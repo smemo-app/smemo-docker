@@ -169,6 +169,28 @@ docker compose exec -T ollama ollama pull llama3.1:8b   # falls LLM gewünscht
 > Aufruf ohne `--dir` lief. Die Skripte nutzen im Container alternativ
 > `SMEMO_DIARIZATION_MODEL_DIR` bzw. `SMEMO_WHISPER_MODEL` aus der Umgebung.
 
+### `PermissionError: /config/.env`
+
+Wird `setup.py` mit `sudo` ausgeführt, entsteht `config/.env` als `root:root 0600`.
+Der API-Container läuft als UID/GID `10001` und kann die Datei dann nicht lesen.
+Rechte korrigieren und API neu starten:
+
+```bash
+cd /home/smsmo/smemo-docker
+sudo chown 10001:10001 config/.env
+sudo chmod 600 config/.env
+sudo docker compose up -d --force-recreate --wait api
+```
+
+Prüfen:
+
+```bash
+sudo ls -l config/.env
+# -rw------- 1 10001 10001 ... config/.env
+```
+
+Ab dem aktuellen Setup-Stand setzt `setup.py` die Rechte automatisch richtig.
+
 ## 5. Tests und Prüfungen
 
 ```bash

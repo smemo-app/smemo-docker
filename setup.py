@@ -7,6 +7,7 @@ TLS/HTTP, Zertifikat) und schreibt die ``.env`` (Compose) sowie ``config/.env``
 """
 from __future__ import annotations
 
+import os
 import secrets
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ CERTS = ROOT / "certs"
 CADDY = ROOT / "caddy"
 CONFIG = ROOT / "config"
 IMAGE = "smemo/api:headless"
+CONTAINER_UID = int(os.environ.get("SMEMO_RUN_UID", "10001"))
+CONTAINER_GID = int(os.environ.get("SMEMO_RUN_GID", "10001"))
 _TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 
@@ -30,7 +33,7 @@ def ask_yes(label: str, default: bool = True) -> bool:
     raw = input(f"{label} (j/n) [{'j' if default else 'n'}]: ").strip().lower()
     if not raw:
         return default
-    return raw.startswith("j") or raw.startswith("y")
+    return raw.startswith(("j", "y"))
 
 
 def ask_choice(label: str, options: list[str], default: str) -> str:
@@ -70,6 +73,31 @@ def write_env(values: dict[str, str], path: Path) -> Path:
     except OSError:  # pragma: no cover - Windows/Container
         pass
     return path
+
+
+def make_container_readable(path: Path) -> None:
+    """Config-Datei für den API-Container (UID/GID 10001) lesbar machen.
+
+    ``config/.env`` wird vom API-Container gelesen, der als eigener Benutzer
+    läuft. Wird das Setup mit ``sudo`` ausgeführt, entsteht die Datei sonst als
+    ``root:root 0600`` und der Start scheitert mit ``Permission denied``.
+    """
+    if os.name != "posix":
+        return
+    try:
+        os.chown(path, CONTAINER_UID, CONTAINER_GID)
+    except OSError:
+        # Kein Root: world-readable als Fallback (die Datei enthält keine
+        # SMEMO_API_TOKEN/Admin-Passwörter – siehe SECRET_KEYS).
+        try:
+            path.chmod(0o644)
+        except OSError:
+            pass
+    else:
+        try:
+            path.chmod(0o640)
+        except OSError:
+            pass
 
 
 #: Werte, die Geheimnisse enthalten – sie gehören nur in die Compose-``.env``,
@@ -265,6 +293,7 @@ def main() -> int:
     # Secrets bleiben ausschließlich in der Compose-``.env``; ``config/.env``
     # enthält nur Einstellungen (weniger Kopien von Zugangsdaten).
     write_env({k: v for k, v in env.items() if k not in SECRET_KEYS}, CONFIG / ".env")
+    make_container_readable(CONFIG / ".env")
     print(f"\n[ok] .env geschrieben: {env_path} (+ {CONFIG / '.env'}, ohne Secrets)")
     if not password and not allow_default:
         print("[i] Admin-Startpasswort: wird beim ersten Start zufällig erzeugt und")
