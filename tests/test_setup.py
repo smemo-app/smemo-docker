@@ -274,6 +274,14 @@ def test_installer_downloads_models_into_writable_volume() -> None:
     assert "python -m app.tools.fetch_whisper --dir /models/whisper/small" in text
 
 
+def test_installer_ships_control_script() -> None:
+    root = Path(__file__).resolve().parents[1]
+    dockerfile = (root / "Dockerfile.installer").read_text(encoding="utf-8")
+    entrypoint = (root / "install" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert "COPY control.py ./control.py" in dockerfile
+    assert "cp /opt/smemo/control.py" in entrypoint
+
+
 def test_example_setup_is_json_serialisable() -> None:
     example = example_setup()
     assert example["port"] == 8080

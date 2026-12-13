@@ -77,8 +77,11 @@ say "[ok] Stand: $(git log -1 --format='%h %s')"
 step "Installer-Dateien"
 cp /opt/smemo/docker-compose.yml "$SRC/$COMPOSE" \
   || die "Compose-Datei konnte nicht nach $SRC kopiert werden."
+cp /opt/smemo/control.py "$SRC/control.py" \
+  || die "Steuerungsskript konnte nicht nach $SRC kopiert werden."
 [ -f "$SRC/$COMPOSE" ] || die "$COMPOSE fehlt in $SRC."
 say "[ok] $SRC/$COMPOSE"
+say "[ok] $SRC/control.py (start/stop/restart/status/logs/down)"
 
 step "Einrichten (headless)"
 set -- --root "$SRC"
@@ -162,7 +165,8 @@ else
   warn "Kein Zugangs-Token in der .env gefunden - bitte pruefen: $SRC/.env"
 fi
 say "Logs:           docker compose logs -f api"
-say "Stoppen:        docker compose down"
+say "Steuerung:      python control.py status|stop|restart"
+say "Stoppen:        python control.py stop   (Daten bleiben)"
 say "Aktualisieren:  docker run ... -e SMEMO_UPDATE=1 smemo/installer"
 say ""
 say "Wichtig: <data>/keys/master.key getrennt sichern - ohne sie sind"

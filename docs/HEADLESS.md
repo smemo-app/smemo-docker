@@ -121,6 +121,34 @@ docker compose down -v         # Volumes löschen
 * Daten: Volumes `smemo-headless_data`, `smemo-headless_models`,
   `smemo-headless_ollama-models` (Details und Backup: `README.md`).
 
+### Steuern ohne Compose-Merken
+
+Im Installer-Container liegt `control.py` unter `/opt/smemo` und im geklonten
+Projekt unter `/install/smemo/control.py`:
+
+```bash
+python control.py status
+python control.py start
+python control.py stop
+python control.py restart
+python control.py logs -f
+python control.py down
+```
+
+Auf dem Host mit Installer-Image (Docker-Socket nötig):
+
+```bash
+docker run --rm -it \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v smemo-install:/install \
+  --entrypoint python smemo/installer:local \
+  /opt/smemo/control.py status
+```
+
+`stop` hält an (Daten bleiben), `down` entfernt Container/Netz (Volumes bleiben),
+`down --volumes --yes` löscht auch Daten und Modelle. Das Skript funktioniert
+nicht im API-Container (kein Docker-Socket).
+
 ### Modelle nachladen (z. B. nach `SMEMO_SKIP_MODELS=1`)
 
 Der Modell-Job läuft mit `read_only: true`; **`/app` ist schreibgeschützt**.

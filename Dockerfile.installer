@@ -36,6 +36,7 @@ COPY --from=dockercli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/d
 WORKDIR /opt/smemo
 COPY smemo_setup ./smemo_setup
 COPY docker-compose.yml ./docker-compose.yml
+COPY control.py ./control.py
 
 COPY install/entrypoint.sh /usr/local/bin/smemo-install
 RUN chmod 0755 /usr/local/bin/smemo-install

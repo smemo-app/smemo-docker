@@ -223,6 +223,33 @@ kopiert `docker-compose.yml` dorthin, schreibt die `.env`, baut das api-Image au
 dem geklonten `backend/` und startet die Dienste. Alle Daten liegen in benannten
 Volumes – das Projekt-Verzeichnis dient nur dem Build.
 
+### Start/Stop/Restart mit `control.py`
+
+Im lokalen Repository (oder im geklonten `/install/smemo`):
+
+```bash
+python control.py status
+python control.py start
+python control.py stop
+python control.py restart
+python control.py logs -f
+python control.py down
+```
+
+Im **Installer-Container** ist das Skript unter `/opt/smemo/control.py` verfügbar:
+
+```bash
+docker run --rm -it \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v smemo-install:/install \
+  --entrypoint python smemo/installer:local \
+  /opt/smemo/control.py status
+```
+
+`stop` hält die Container an (Daten bleiben); `down` entfernt sie (Volumes bleiben);
+`down --volumes --yes` löscht zusätzlich alle Daten und Modelle. Das Skript läuft
+**nicht** im normalen API-Container – der hat absichtlich keinen Docker-Socket.
+
 > **Privates Projekt-Repo:** dem Installer einen GitHub-Token mit Lesezugriff
 > mitgeben: `-e SMEMO_GIT_TOKEN=<PAT>` (oder `SMEMO_REPO` bereits mit
 > Zugangsdaten). Ohne Token schlägt der Clone fehl.
