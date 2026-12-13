@@ -307,7 +307,11 @@ docker run --rm -v smemo-headless_data:/data -v "$PWD":/backup alpine \
 ```
 
 **`keys/master.key` getrennt sichern** – ohne diese Datei sind verschlüsselte
-Aufnahmen später nicht mehr lesbar.
+Aufnahmen und versiegelte DB-Texte später nicht mehr lesbar. Ebenso
+**`keys/admin-kek.key`** (Admin-Recovery) getrennt aufbewahren; Admin-Zugriffe
+werden im Audit-Log (`key_access_log`) protokolliert. Beide Pfade lassen sich
+über `SMEMO_MASTER_KEY_FILE`/`SMEMO_ADMIN_KEY_FILE` (z. B. Docker-Secrets)
+überschreiben.
 
 ## Tests und Prüfungen
 
