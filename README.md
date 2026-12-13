@@ -232,6 +232,7 @@ python control.py status
 python control.py start
 python control.py stop
 python control.py restart
+python control.py diagnose
 python control.py logs -f
 python control.py down
 ```
@@ -247,8 +248,10 @@ docker run --rm -it \
 ```
 
 `stop` hält die Container an (Daten bleiben); `down` entfernt sie (Volumes bleiben);
-`down --volumes --yes` löscht zusätzlich alle Daten und Modelle. Das Skript läuft
-**nicht** im normalen API-Container – der hat absichtlich keinen Docker-Socket.
+`down --volumes --yes` löscht zusätzlich alle Daten und Modelle. `start` zeigt bei
+einem Fehlschlag automatisch die letzten API-Logs; `diagnose` prüft zusätzlich
+`.env`/Token und zeigt Compose-Status + Logs. Das Skript läuft **nicht** im
+normalen API-Container – der hat absichtlich keinen Docker-Socket.
 
 > **Privates Projekt-Repo:** dem Installer einen GitHub-Token mit Lesezugriff
 > mitgeben: `-e SMEMO_GIT_TOKEN=<PAT>` (oder `SMEMO_REPO` bereits mit

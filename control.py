@@ -262,6 +262,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("status", help="Status und /api/health anzeigen", parents=[common])
 
+    commands.add_parser(
+        "diagnose",
+        help="Compose-Status, Env-Prüfung und API-Logs ausgeben",
+        parents=[common],
+    )
+
     logs = commands.add_parser("logs", help="API-Logs anzeigen", parents=[common])
     logs.add_argument("-f", "--follow", action="store_true", help="live verfolgen")
     logs.add_argument(
@@ -304,6 +310,25 @@ def run(args: argparse.Namespace) -> int:
 
     base = compose_prefix(docker, files, lan=use_lan)
     service = (getattr(args, "service", None) or "").strip() or None
+
+    if args.command == "diagnose":
+        print(f"Projektordner: {root}")
+        print(f".env:          {'vorhanden' if (root / '.env').is_file() else 'FEHLT'}")
+        print(
+            "API-Token:     "
+            f"{'gesetzt' if (env.get('SMEMO_API_TOKEN') or '').strip() else 'FEHLT'}"
+        )
+        print(f"LAN/TLS:       {'aktiv' if use_lan else 'aus'}")
+        code = _execute(
+            [*base, "ps", "--all"], root, dry_run=getattr(args, "dry_run", False)
+        )
+        print("\n--- API-Logs (letzte 100 Zeilen) ---")
+        logs_code = _execute(
+            [*base, "logs", "--tail", "100", "api"],
+            root,
+            dry_run=getattr(args, "dry_run", False),
+        )
+        return code or logs_code
 
     if args.command == "start":
         command = [
@@ -363,9 +388,22 @@ def run(args: argparse.Namespace) -> int:
     sys.stdout.flush()
     code = _execute(command, root, dry_run=getattr(args, "dry_run", False))
 
+    if args.command == "start" and code != 0 and not getattr(args, "dry_run", False):
+        print(
+            "\nStart fehlgeschlagen – letzte API-Logs (Ursache steht unten):",
+            file=sys.stderr,
+        )
+        _execute([*base, "logs", "--tail", "80", "api"], root, dry_run=False)
+        print(
+            "Hinweis: python control.py diagnose   (Status + Logs + Env-Prüfung)",
+            file=sys.stderr,
+        )
+
     if args.command == "status" and not getattr(args, "dry_run", False):
         ok, detail = _health(env)
         print(f"API: {'erreichbar' if ok else 'nicht erreichbar'} – {detail}")
+        if not ok:
+            print("Tipp: python control.py diagnose   (Status + API-Logs)")
         if code == 0 and not ok:
             code = 1
     elif args.command == "down" and code == 0 and not getattr(args, "dry_run", False):

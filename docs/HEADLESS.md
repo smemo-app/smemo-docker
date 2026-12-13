@@ -131,6 +131,7 @@ python control.py status
 python control.py start
 python control.py stop
 python control.py restart
+python control.py diagnose
 python control.py logs -f
 python control.py down
 ```

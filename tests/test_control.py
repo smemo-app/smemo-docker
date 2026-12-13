@@ -115,6 +115,28 @@ def test_status_runs_health(root: Path, runner: FakeRunner, capsys: pytest.Captu
     assert "127.0.0.1:8099" in output
 
 
+def test_start_failure_shows_logs(
+    root: Path, runner: FakeRunner, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner.code = 1
+    assert _run(root, "start") == 1
+    commands = [call[0] for call in runner.calls]
+    assert any("logs" in command for command in commands)
+    assert "Start fehlgeschlagen" in capsys.readouterr().err
+
+
+def test_diagnose_prints_status_check_and_logs(
+    root: Path, runner: FakeRunner, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _run(root, "diagnose") == 0
+    commands = [call[0] for call in runner.calls]
+    assert any("ps" in command for command in commands)
+    assert any("logs" in command for command in commands)
+    output = capsys.readouterr().out
+    assert "Projektordner" in output
+    assert "API-Token" in output
+
+
 def test_dry_run_does_not_call_docker(
     root: Path, runner: FakeRunner, capsys: pytest.CaptureFixture[str]
 ) -> None:
