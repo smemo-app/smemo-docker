@@ -172,6 +172,10 @@ headless. Alle Werte sind **Richtwerte** (Whisper als `int8` auf CPU bzw.
 > Für die Auswertung von Transkripten genügt meist `llama3.1:8b`. Modelle werden
 > einmalig geladen: `docker compose --profile setup run --rm models` bzw.
 > `docker compose exec -T ollama ollama pull <tag>`.
+>
+> Wird ein Download-Skript einzeln gestartet, immer `--dir /models/...` setzen:
+> der Modell-Container hat `/app` schreibgeschützt (`read_only: true`), nur das
+> Volume `/models` ist beschreibbar.
 
 ### Kurz-Faustregel: welche Hardware reicht?
 

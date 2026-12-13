@@ -266,6 +266,14 @@ def test_summary_reports_url_and_token(tmp_path: Path) -> None:
     assert "master.key" in lines
 
 
+def test_installer_downloads_models_into_writable_volume() -> None:
+    """``models`` läuft read-only; Downloads müssen nach /models (rw) gehen."""
+    entrypoint = (Path(__file__).resolve().parents[1] / "install" / "entrypoint.sh")
+    text = entrypoint.read_text(encoding="utf-8")
+    assert "python -m app.tools.fetch_models --dir /models/sherpa" in text
+    assert "python -m app.tools.fetch_whisper --dir /models/whisper/small" in text
+
+
 def test_example_setup_is_json_serialisable() -> None:
     example = example_setup()
     assert example["port"] == 8080

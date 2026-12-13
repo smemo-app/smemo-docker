@@ -119,13 +119,15 @@ if [ "${SMEMO_SKIP_MODELS:-0}" != "1" ]; then
   step "Modelle vorbereiten"
   docker compose up -d ollama || die "Ollama konnte nicht gestartet werden."
   say "Sprecher-Modelle (sherpa, ~35 MB)"
+  # Wichtig: /app ist im Modell-Container schreibgeschützt (read_only). Der
+  # Zielordner muss deshalb im beschreibbaren Volume /models liegen.
   docker compose --profile setup run --rm models \
-    python -m app.tools.fetch_models \
-    || die "Sprecher-Modelle konnten nicht geladen werden (Internet prüfen)."
+    python -m app.tools.fetch_models --dir /models/sherpa \
+    || die "Sprecher-Modelle konnten nicht geladen werden (Internet/Volume-Rechte prüfen)."
   say "Whisper small (~500 MB, geprüft)"
   docker compose --profile setup run --rm models \
     python -m app.tools.fetch_whisper --dir /models/whisper/small \
-    || die "Whisper-Modell konnte nicht geladen werden (Internet prüfen)."
+    || die "Whisper-Modell konnte nicht geladen werden (Internet/Volume-Rechte prüfen)."
   if [ "$LLM_BACKEND" = "ollama" ]; then
     MODEL="$(env_value SMEMO_OLLAMA_MODEL "$SRC/.env")"
     MODEL="${MODEL:-llama3.1:8b}"

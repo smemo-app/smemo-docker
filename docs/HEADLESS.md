@@ -121,6 +121,25 @@ docker compose down -v         # Volumes löschen
 * Daten: Volumes `smemo-headless_data`, `smemo-headless_models`,
   `smemo-headless_ollama-models` (Details und Backup: `README.md`).
 
+### Modelle nachladen (z. B. nach `SMEMO_SKIP_MODELS=1`)
+
+Der Modell-Job läuft mit `read_only: true`; **`/app` ist schreibgeschützt**.
+Downloads müssen deshalb ausdrücklich in das beschreibbare Volume `/models`
+gehen:
+
+```bash
+cd /install/smemo
+docker compose --profile setup run --rm models \
+  python -m app.tools.fetch_models --dir /models/sherpa
+docker compose --profile setup run --rm models \
+  python -m app.tools.fetch_whisper --dir /models/whisper/small
+docker compose exec -T ollama ollama pull llama3.1:8b   # falls LLM gewünscht
+```
+
+> Fehler `OSError: [Errno 30] Read-only file system: 'models'` bedeutet, dass ein
+> Aufruf ohne `--dir` lief. Die Skripte nutzen im Container alternativ
+> `SMEMO_DIARIZATION_MODEL_DIR` bzw. `SMEMO_WHISPER_MODEL` aus der Umgebung.
+
 ## 5. Tests und Prüfungen
 
 ```bash
