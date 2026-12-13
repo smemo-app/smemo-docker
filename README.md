@@ -121,7 +121,8 @@ docker compose exec -T ollama ollama pull llama3.1:8b
 ```
 
 Oberfläche: `http://127.0.0.1:8080` → zuerst **Zugangs-Token** (aus `.env`),
-dann `admin` + Startpasswort.
+dann `admin` + Startpasswort. Mit demselben Zugangs-Token lässt sich auf der
+Anmeldeseite auch ein eigenes **Konto erstellen** (`SMEMO_ALLOW_REGISTRATION`).
 
 Alternativ nur das Image bauen (ohne Compose):
 
