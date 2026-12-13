@@ -151,6 +151,11 @@ if [ -n "$TOKEN" ]; then
   say "Oberflaeche:    http://127.0.0.1:$PORT"
   say "Benutzer:       admin"
   say "Zugangs-Token:  $TOKEN"
+  if [ -n "$(env_value SMEMO_ADMIN_INITIAL_PASSWORD "$SRC/.env")" ]; then
+    say "Startpasswort:  aus dem Setup (SMEMO_ADMIN_INITIAL_PASSWORD)"
+  else
+    say "Startpasswort:  zufaellig erzeugt - initial-admin-password.txt im Daten-Volume"
+  fi
 else
   warn "Kein Zugangs-Token in der .env gefunden - bitte pruefen: $SRC/.env"
 fi

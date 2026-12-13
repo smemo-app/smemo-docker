@@ -275,6 +275,9 @@ def env_values(settings: HeadlessSettings) -> dict[str, str]:
     values["SMEMO_BREAK_GLASS"] = (
         "false" if settings.lan.enabled and settings.lan.disable_break_glass else "true"
     )
+    # Kein Standard-Login admin/admin: ohne Startpasswort erzeugt das Backend eins
+    # und legt es in <data>/initial-admin-password.txt (0600) ab.
+    values["SMEMO_ALLOW_DEFAULT_ADMIN"] = "false"
     return values
 
 
@@ -341,7 +344,7 @@ def summary(settings: HeadlessSettings, root: Path) -> list[str]:
         (
             "Startpasswort: aus dem Setup"
             if settings.admin_password
-            else "Startpasswort: Standard admin/admin (leer)"
+            else "Startpasswort: zufällig beim ersten Start (initial-admin-password.txt im Daten-Volume)"
         ),
         f"Zugangs-Token: {token or '(fehlt)'}",
         f"Whisper:       {whisper_env_value(settings.whisper_model)}",

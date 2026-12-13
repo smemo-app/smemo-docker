@@ -17,8 +17,11 @@
 
 ARG SMEMO_REPO=https://github.com/smemo-app/smemo-server.git
 ARG SMEMO_REF=main
+# Basis-Image ist überschreibbar/pinnbar (Digest statt Tag empfohlen):
+#   docker build --build-arg PYTHON_IMAGE=python:3.12.8-slim@sha256:...
+ARG PYTHON_IMAGE=python:3.12-slim
 
-FROM python:3.12-slim AS src
+FROM ${PYTHON_IMAGE} AS src
 ARG SMEMO_REPO
 ARG SMEMO_REF
 ARG SMEMO_GIT_TOKEN=
@@ -41,7 +44,7 @@ RUN --mount=type=secret,id=git_token,required=false \
  && git clone --depth 1 --branch "$SMEMO_REF" "$URL" /src \
  && rm -rf /src/.git
 
-FROM python:3.12-slim AS base
+FROM ${PYTHON_IMAGE} AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -65,12 +68,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY --from=src /src/backend/app ./app
 COPY --from=src /src/backend/config.json ./config.json
 
+# Proxy-Header (X-Forwarded-Proto) nur von vertrauenswürdigen Quellen lesen;
+# Compose setzt FORWARDED_ALLOW_IPS bei Bedarf auf die Proxy-IP.
 ENV SMEMO_HOST=0.0.0.0 \
     SMEMO_PORT=8080 \
     SMEMO_DATA_DIR=/data \
     SMEMO_MODELS_DIR=/models \
     SMEMO_CONFIG_FILE=/app/config.json \
     SMEMO_WHISPER_DOWNLOAD_ROOT=/models/whisper \
+    FORWARDED_ALLOW_IPS=127.0.0.1 \
     HF_HOME=/models/hf \
     XDG_CACHE_HOME=/tmp/cache \
     TMPDIR=/tmp
@@ -85,4 +91,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=4)"
 
-CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080", "--no-server-header", "--proxy-headers", "--forwarded-allow-ips", "*"]
+CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080", "--no-server-header", "--proxy-headers"]

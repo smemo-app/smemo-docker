@@ -64,7 +64,19 @@ def read_env(path: Path) -> dict[str, str]:
 def write_env(values: dict[str, str], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(f"{k}={v}" for k, v in values.items()) + "\n", encoding="utf-8")
+    # Zugangsdaten: nur der Eigentümer darf lesen (Windows/Container: best effort).
+    try:
+        path.chmod(0o600)
+    except OSError:  # pragma: no cover - Windows/Container
+        pass
     return path
+
+
+#: Werte, die Geheimnisse enthalten – sie gehören nur in die Compose-``.env``,
+#: nicht zusätzlich in ``config/.env`` (das Backend liest sie aus der Umgebung).
+SECRET_KEYS = frozenset(
+    {"SMEMO_API_TOKEN", "SMEMO_ADMIN_INITIAL_PASSWORD", "SMEMO_REMOTE_LLM_API_KEY", "SMEMO_GIT_TOKEN"}
+)
 
 
 def _docker() -> str | None:
@@ -182,14 +194,22 @@ def main() -> int:
     token = env.get("SMEMO_API_TOKEN", "").strip()
     if not token:
         token = new_token(48)
-        print(f"[i] Neuer API-Token erzeugt: {token}")
+        print(f"[i] Neuer API-Token erzeugt: {token}  (wird nur hier angezeigt – bitte notieren)")
     else:
         print("[i] Vorhandener API-Token bleibt erhalten.")
     env["SMEMO_API_TOKEN"] = token
 
-    env["SMEMO_ADMIN_INITIAL_PASSWORD"] = ask(
-        "Admin-Startpasswort (leer = Standard admin/admin)", env.get("SMEMO_ADMIN_INITIAL_PASSWORD", "")
+    password = ask(
+        "Admin-Startpasswort (leer = zufälliges Passwort in <data>/initial-admin-password.txt)",
+        env.get("SMEMO_ADMIN_INITIAL_PASSWORD", ""),
     )
+    env["SMEMO_ADMIN_INITIAL_PASSWORD"] = password
+    allow_default = False
+    if not password:
+        allow_default = ask_yes(
+            "Standard-Login admin/admin erlauben (nicht empfohlen)", False
+        )
+    env["SMEMO_ALLOW_DEFAULT_ADMIN"] = "true" if allow_default else "false"
     port = ask("Host-Port der Oberflaeche", env.get("SMEMO_PORT", "8080"))
     env["SMEMO_PORT"] = port
 
@@ -219,12 +239,16 @@ def main() -> int:
         env["SMEMO_ALLOWED_HOSTS"] = ",".join([host, *ips])
         env["SMEMO_COOKIE_SECURE"] = "always"
         env["SMEMO_HSTS_SECONDS"] = "31536000"
+        # LAN: Benutzertrennung gilt – der Token ist kein Admin-Break-Glass.
+        env["SMEMO_BREAK_GLASS"] = "false"
     else:
         env["SMEMO_LAN_BIND"] = "127.0.0.1"
         env["SMEMO_PUBLIC_ORIGIN"] = ""
         env["SMEMO_ALLOWED_HOSTS"] = ""
         env["SMEMO_COOKIE_SECURE"] = "auto"
         env["SMEMO_HSTS_SECONDS"] = "0"
+        # Lokal bewusst: Token darf als Admin-Break-Glass für Client/App dienen.
+        env["SMEMO_BREAK_GLASS"] = "true"
 
     if http_extra:
         env["SMEMO_BIND_ADDRESS"] = "0.0.0.0"
@@ -238,8 +262,13 @@ def main() -> int:
 
     write_env(env, env_path)
     CONFIG.mkdir(parents=True, exist_ok=True)
-    write_env(env, CONFIG / ".env")
-    print(f"\n[ok] .env geschrieben: {env_path} (+ {CONFIG / '.env'})")
+    # Secrets bleiben ausschließlich in der Compose-``.env``; ``config/.env``
+    # enthält nur Einstellungen (weniger Kopien von Zugangsdaten).
+    write_env({k: v for k, v in env.items() if k not in SECRET_KEYS}, CONFIG / ".env")
+    print(f"\n[ok] .env geschrieben: {env_path} (+ {CONFIG / '.env'}, ohne Secrets)")
+    if not password and not allow_default:
+        print("[i] Admin-Startpasswort: wird beim ersten Start zufällig erzeugt und")
+        print("    liegt danach im Daten-Volume als initial-admin-password.txt (0600).")
     if not (CONFIG / "config.json").is_file():
         print("[!] config/config.json fehlt - lege die Standard-Konfiguration an (siehe Repo/config).")
 

@@ -52,8 +52,11 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 > Details: Abschnitt „Docker & Docker Compose installieren (Linux)“ in der README.
 
 > **`.env`:** `SMEMO_API_TOKEN` ist **Pflicht** (Zugangs-Token, z. B.
-> `openssl rand -hex 32`); `SMEMO_ADMIN_INITIAL_PASSWORD` ist **optional**
-> (Startpasswort des `admin`-Kontos; leer = Standard-Login admin/admin).
+> `openssl rand -hex 32`); `SMEMO_ADMIN_INITIAL_PASSWORD` ist **optional**. Ist es
+> leer, erzeugt das Backend ein zufälliges Startpasswort und legt es im
+> Daten-Volume als `initial-admin-password.txt` (0600) ab – der Pfad steht im
+> Startlog. Der Standard-Login `admin`/`admin` gilt nur mit
+> `SMEMO_ALLOW_DEFAULT_ADMIN=true` (nicht empfohlen).
 
 Direkt mit Docker (ohne Repo-Kopie auf dem Host):
 
@@ -82,7 +85,7 @@ Der Dialog stellt dieselben Fragen wie der Launcher-Assistent (nur Text):
 | Whisper-Modell | `SMEMO_WHISPER_MODEL=/models/whisper/<größe>` |
 | KI-Auswertung j/n | `SMEMO_OLLAMA_MODEL`, `SMEMO_LLM_BACKEND` (`ollama` bzw. `mock`) |
 | Datenbank | `SMEMO_DB_ENGINE`/`_HOST`/`_PORT`/`_NAME`/`_USER`/`_PASSWORD` |
-| Admin-Startpasswort | `SMEMO_ADMIN_INITIAL_PASSWORD` (leer = Standard admin/admin) |
+| Admin-Startpasswort | `SMEMO_ADMIN_INITIAL_PASSWORD` (leer = zufällig, Datei im Daten-Volume) |
 
 Zusätzlich immer: `SMEMO_API_TOKEN` (zufällig, 48 Zeichen),
 `SMEMO_OLLAMA_URL=http://ollama:11434`.

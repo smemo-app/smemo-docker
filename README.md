@@ -103,7 +103,7 @@ sich das Startpasswort des `admin`-Kontos vorgeben:
 | Variable | Pflicht | Bedeutung |
 |---|---|---|
 | `SMEMO_API_TOKEN` | **ja** | Zugangs-Token (Pre-Secret). Ohne Wert startet die API nicht. Erzeugen: `openssl rand -hex 32` |
-| `SMEMO_ADMIN_INITIAL_PASSWORD` | optional | Startpasswort für `admin` (nur bei neuer, leerer Datenbank). Leer = Standard-Login `admin`/`admin` (bitte danach ändern) |
+| `SMEMO_ADMIN_INITIAL_PASSWORD` | optional | Startpasswort für `admin` (nur bei neuer, leerer Datenbank). Leer = zufälliges Passwort im Daten-Volume (`initial-admin-password.txt`, 0600); `SMEMO_ALLOW_DEFAULT_ADMIN=true` erlaubt bewusst `admin`/`admin` |
 
 ```bash
 cp .env.example .env
@@ -231,7 +231,7 @@ Volumes – das Projekt-Verzeichnis dient nur dem Build.
 | `--whisper` | `SMEMO_WHISPER_MODEL=/models/whisper/<größe>` |
 | `--llm-model` / `--without-llm` | `SMEMO_OLLAMA_MODEL`, `SMEMO_LLM_BACKEND` (`ollama` bzw. `mock`) |
 | `--db` und `--db-*` | `SMEMO_DB_ENGINE`/`_HOST`/`_PORT`/`_NAME`/`_USER`/`_PASSWORD` |
-| `--admin-password` | `SMEMO_ADMIN_INITIAL_PASSWORD` (leer = Backend erzeugt eins) |
+| `--admin-password` | `SMEMO_ADMIN_INITIAL_PASSWORD` (leer = Backend erzeugt eins und legt es im Daten-Volume ab) |
 
 Zusätzlich immer: `SMEMO_API_TOKEN` (zufällig, 48 Zeichen),
 `SMEMO_OLLAMA_URL=http://ollama:11434`.
@@ -320,10 +320,13 @@ docker compose config -q                             # Compose gültig?
 
 ## Grenzen
 
-* **Socket-Zugriff = Root-Rechte.** Nur auf eigenen Rechnern nutzen.
+* **Socket-Zugriff = Root-Rechte.** Nur auf eigenen Rechnern nutzen. `setup.sh`
+  und `setup.ps1` fragen vor dem Start ausdrücklich nach (unbeaufsichtigt:
+  `SMEMO_YES=1`).
 * **Internet nötig**: GitHub (Projekt-Klon), Docker Hub (Basis-Images),
   PyPI (Image-Build), Modell-Downloads. Das Projekt-Repo ist privat →
-  `SMEMO_GIT_TOKEN` setzen, bis es öffentlich ist.
+  `SMEMO_GIT_TOKEN` setzen, bis es öffentlich ist. Sicherer als Build-Arg:
+  `docker build --secret id=git_token,src=.git-token`.
 * **Datenbank**: Auswahl wird als `SMEMO_DB_*` gespeichert; aktiv bleibt
   **SQLite** (Server-Datenbanken sind im Projekt vorbereitet).
 * **Plattform**: Images sind an die Architektur gebunden (`linux/amd64`/`arm64`).

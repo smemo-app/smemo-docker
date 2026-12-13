@@ -37,6 +37,24 @@ fi
 
 say "Starte Installer (Abbruch mit Strg+C)"
 say ""
+say "Hinweis: Der Installer-Container bindet den Docker-Socket ein (/var/run/docker.sock)."
+say "         Das entspricht Root-Rechten auf diesem Rechner - nur auf eigenen Hosts nutzen."
+yes="${SMEMO_YES:-0}"
+case "$yes" in
+  1|true|ja|yes|on) : ;;
+  *)
+    if [ -t 0 ]; then
+      printf 'Trotzdem fortfahren? (j/N) '
+      read -r answer || answer=""
+      case "$answer" in
+        j|J|y|Y|ja|yes) : ;;
+        *) die "Abgebrochen. Für unbeaufsichtigte Läufe SMEMO_YES=1 setzen." ;;
+      esac
+    else
+      die "Keine Konsole: für unbeaufsichtigte Läufe SMEMO_YES=1 setzen (Socket-Zugriff = Root-Rechte)."
+    fi
+    ;;
+esac
 exec docker run --rm -it \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$VOLUME:/install" \

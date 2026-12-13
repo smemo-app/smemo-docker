@@ -18,7 +18,7 @@ name: smemo-headless
 
 services:
   ollama:
-    image: ollama/ollama:latest
+    image: ${SMEMO_OLLAMA_IMAGE:-ollama/ollama:latest}
     restart: unless-stopped
     volumes:
       - ollama-models:/root/.ollama
@@ -46,6 +46,8 @@ services:
         SMEMO_REPO: ${SMEMO_REPO:-https://github.com/smemo-app/smemo-server.git}
         SMEMO_REF: ${SMEMO_REF:-main}
         SMEMO_GIT_TOKEN: ${SMEMO_GIT_TOKEN:-}
+        # Basis-Image festlegen (für reproduzierbare Builds auf Digest pinnen).
+        PYTHON_IMAGE: ${SMEMO_PYTHON_IMAGE:-python:3.12-slim}
         CACHEBUST: ${SMEMO_CACHEBUST:-1}
     image: smemo/api:headless
     # Container läuft mit dem Image-Benutzer, die Volumes gehören ihm (Appliance).
@@ -71,11 +73,17 @@ services:
       SMEMO_MULTI_USER: ${SMEMO_MULTI_USER:-true}
       SMEMO_ENCRYPT_FILES: ${SMEMO_ENCRYPT_FILES:-true}
       SMEMO_ADMIN_INITIAL_PASSWORD: ${SMEMO_ADMIN_INITIAL_PASSWORD:-}
+      SMEMO_ALLOW_DEFAULT_ADMIN: ${SMEMO_ALLOW_DEFAULT_ADMIN:-false}
       SMEMO_MASTER_KEY_FILE: ${SMEMO_MASTER_KEY_FILE:-}
       SMEMO_REMOTE_LLM_API_KEY: ${SMEMO_REMOTE_LLM_API_KEY:-}
       SMEMO_ALLOW_INSECURE: ${SMEMO_ALLOW_INSECURE:-false}
       SMEMO_GATE_MODE: ${SMEMO_GATE_MODE:-explain}
-      SMEMO_BREAK_GLASS: ${SMEMO_BREAK_GLASS:-true}
+      SMEMO_BREAK_GLASS: ${SMEMO_BREAK_GLASS:-false}
+      SMEMO_AUTH_RATE_LIMIT_ATTEMPTS: ${SMEMO_AUTH_RATE_LIMIT_ATTEMPTS:-10}
+      SMEMO_AUTH_RATE_LIMIT_WINDOW_SECONDS: ${SMEMO_AUTH_RATE_LIMIT_WINDOW_SECONDS:-300}
+      # Proxy-Header nur von vertrauenswürdigen Quellen (Caddy im Compose-Netz).
+      # Für Proxy-Betrieb außerhalb von Compose auf die Proxy-IP setzen.
+      FORWARDED_ALLOW_IPS: ${SMEMO_FORWARDED_ALLOW_IPS:-127.0.0.1}
       # Vom Setup gesetzt (Umgebung schlägt backend/config.json)
       SMEMO_WHISPER_MODEL: ${SMEMO_WHISPER_MODEL:-/models/whisper/small}
       SMEMO_OLLAMA_MODEL: ${SMEMO_OLLAMA_MODEL:-llama3.1:8b}
@@ -99,6 +107,10 @@ services:
       - data:/data
       - models:/models
       - ./config:/config:ro
+      # Optional: Master-Key getrennt von den Aufnahmen aufbewahren (eigenes
+      # Volume). Dazu hier einkommentieren und in der .env setzen:
+      #   SMEMO_MASTER_KEY_FILE=/keys/master.key
+      # - keys:/keys
     tmpfs:
       - /tmp:rw,size=2g,mode=1777
     read_only: true
@@ -109,12 +121,13 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
+      # Ohne Token: /api/health antwortet öffentlich mit Status + Zeit.
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import os,urllib.request;r=urllib.request.Request('http://127.0.0.1:8080/api/health',headers={'X-API-Token':os.environ.get('SMEMO_API_TOKEN','')});urllib.request.urlopen(r,timeout=4)",
+          "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/api/health',timeout=4)",
         ]
       interval: 30s
       timeout: 6s
@@ -187,4 +200,5 @@ volumes:
   caddy-conf:
   caddy-data:
   caddy-config:
+  # keys:   # optional, siehe Kommentar beim api-Volume (Master-Key getrennt)
 

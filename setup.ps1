@@ -62,6 +62,15 @@ if ($LASTEXITCODE -ne 0) { Fail "Build des Installer-Images fehlgeschlagen (Inte
 
 Say "Starte Installer (Abbruch mit Strg+C)"
 Say ""
+Say "Hinweis: Der Installer-Container bindet den Docker-Socket ein."
+Say "         Das entspricht Root-Rechten auf diesem Rechner - nur auf eigenen Hosts nutzen."
+$assumeYes = $env:SMEMO_YES -match '^(1|true|ja|yes|on)$'
+if (-not $assumeYes) {
+    $answer = Read-Host "Trotzdem fortfahren? (j/N)"
+    if ($answer -notmatch '^(j|ja|y|yes)$') {
+        Fail "Abgebrochen. Fuer unbeaufsichtigte Laeufe `$env:SMEMO_YES=1 setzen."
+    }
+}
 
 $runArgs = @(
     "run", "--rm", "-it",

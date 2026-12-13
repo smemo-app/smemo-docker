@@ -126,6 +126,7 @@ def test_env_values_local_and_llm_off() -> None:
     assert values["SMEMO_PUBLIC_HOST"] == ""  # wie im Launcher: lokal kein LAN-Name
     assert values["SMEMO_PUBLIC_ORIGIN"] == ""
     assert values["SMEMO_BREAK_GLASS"] == "true"  # lokal bleibt der Token nutzbar
+    assert values["SMEMO_ALLOW_DEFAULT_ADMIN"] == "false"  # kein admin/admin
     assert "SMEMO_API_TOKEN" not in values  # Token bleibt erhalten/kommt aus apply
 
 
@@ -148,6 +149,21 @@ def test_env_values_lan_and_database() -> None:
     assert values["SMEMO_DB_ENGINE"] == "mssql"
     assert values["SMEMO_DB_HOST"] == "db"
     assert values["SMEMO_DB_PORT"] == "1433"
+
+
+def test_write_env_sets_owner_only_permissions(tmp_path: Path) -> None:
+    """Die Compose-``.env`` enthält Zugangsdaten – nur der Eigentümer darf lesen."""
+    import os
+
+    import setup as wizard  # lokal: damit pytest.ini/conftest den Root nutzt
+
+    path = tmp_path / "config" / ".env"
+    wizard.write_env({"SMEMO_API_TOKEN": "geheim"}, path)
+    assert path.read_text(encoding="utf-8") == "SMEMO_API_TOKEN=geheim\n"
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert "SMEMO_API_TOKEN" in wizard.SECRET_KEYS
+    assert "SMEMO_GIT_TOKEN" in wizard.SECRET_KEYS
 
 
 def test_render_env_writes_sections_and_values() -> None:
