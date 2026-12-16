@@ -200,6 +200,14 @@ headless. Alle Werte sind **Richtwerte** (Whisper als `int8` auf CPU bzw.
 > einmalig geladen: `docker compose --profile setup run --rm models` bzw.
 > `docker compose exec -T ollama ollama pull <tag>`.
 >
+> Der Ollama-Container lädt standardmäßig **nur ein Modell und verarbeitet eine
+> Anfrage gleichzeitig** (`OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`),
+> damit 8B-Modelle auf Hosts mit 16 GB RAM nicht vom OOM-Killer beendet werden.
+> Bei Bedarf in `.env` erhöhen. Erscheint `llama-server process has terminated:
+> signal: killed`, ist der Speicher knapp: kleineres Modell
+> (`SMEMO_OLLAMA_MODEL=llama3.2:3b`) und/oder `ollama_num_ctx` in `config.json`
+> reduzieren (z. B. `4096`), mehr RAM/Swap bzw. Docker-Desktop-Speicher geben.
+>
 > Wird ein Download-Skript einzeln gestartet, immer `--dir /models/...` setzen:
 > der Modell-Container hat `/app` schreibgeschützt (`read_only: true`), nur das
 > Volume `/models` ist beschreibbar.

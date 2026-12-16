@@ -26,6 +26,10 @@ services:
       OLLAMA_HOST: 0.0.0.0:11434
       # Nur Modelle aus dem lokalen Volume; kein Telemetrie-Call.
       OLLAMA_NOPRUNE: "1"
+      # Speicher schonen: nur ein Modell und eine Anfrage gleichzeitig laden.
+      # Verhindert OOM-Kills („signal: killed“) bei 8B-Modellen auf kleinen Hosts.
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
     # Kein Host-Port: nur die API (und der Modell-Job) erreichen Ollama.
     security_opt:
       - no-new-privileges:true
