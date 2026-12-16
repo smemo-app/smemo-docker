@@ -75,22 +75,49 @@ docker compose version
 
 ## Schnellstart: Setup-Assistent (CLI)
 
-Ein Befehl führt durch alle wichtigen Einstellungen (Token, Admin-Passwort,
-lokal/LAN, TLS **oder** zusätzlich HTTP, Zertifikat lokal/Let's Encrypt/eigenes).
-Er legt `config/` (`config.json` + `.env`) und die `.env` an; Zertifikate werden
-im `smemo/api:headless`-Image erzeugt, die CA-Installation je Betriebssystem wird
-ausgegeben.
+`python setup.py` führt durch alle Einstellungen (Token, Admin-Passwort,
+lokal/LAN, TLS **oder** zusätzlich HTTP, Zertifikat lokal/Let's Encrypt/eigenes)
+und schreibt zwei Dateien:
+
+* `.env` – Compose-Werte inkl. Zugangsdaten (nur für den Eigentümer lesbar)
+* `config/.env` – App-Einstellungen ohne Secrets (im Container lesbar)
+
+Beide Dateien werden atomar geschrieben; vor Änderungen legt das Setup eine
+Sicherung als `<datei>.bak` an, eigene Kommentare in der `.env` bleiben erhalten.
+Die Sicherung enthält ebenfalls Zugangsdaten (Modus 0600) und kann nach
+erfolgreicher Prüfung gelöscht werden. Zertifikate werden im
+`smemo/api:headless`-Image erzeugt. Ein vorhandenes Zertifikat prüft das Setup
+(Passung zum Schlüssel, Ablauf, SAN) und kopiert es nach `certs/server.crt` +
+`certs/server.key`. Sind in `certs/` bereits Zertifikate vorhanden, fragt das
+Setup vor dem Erzeugen bzw. Überschreiben nach (Standard: **nicht** überschreiben).
+Ohne Konsole bleiben vorhandene Zertifikate erhalten; `--force-certs` erzwingt
+ein Neuausstellen.
 
 ```bash
-python setup.py
+python setup.py                 # interaktiv
+python setup.py --check         # Umgebung/Rechte prüfen (schreibt nichts)
+python setup.py --dry-run       # geplante Werte anzeigen (Secrets maskiert)
+python setup.py --yes --mode local --port 8080
+python setup.py --yes --mode lan --host smemo.lan --ip 192.168.1.20 --cert local
+python setup.py --mode lan --cert custom \
+  --cert-file /etc/ssl/fullchain.pem --key-file /etc/ssl/privkey.pem
 # LAN/TLS starten:
 docker compose -f docker-compose.yml -f docker-compose.tls.yml --profile lan up -d --build
 # nur lokal:
 docker compose up -d --build
 ```
 
-`config/config.json` ist versioniert (Feineinstellungen); `config/.env` und
-`certs/`/`caddy/` sind **lokal** (gitignored, keine Secrets committen).
+Bei Let's Encrypt schreibt das Setup zusätzlich `docker-compose.acme.yml`
+(veröffentlicht Port 80 für die HTTP-01-Prüfung); Start dann mit
+`-f docker-compose.acme.yml` (siehe Ausgabe am Ende).
+
+Schreibfehler (z. B. `config/.env` gehört `root`) meldet das Setup **vor** dem
+Schreiben mit Besitzer/Rechten und dem passenden `chown`-Befehl. Wird das Setup
+per `sudo` ausgeführt, gehören die Dateien danach dem aufrufenden Benutzer –
+ein späterer Lauf ohne `sudo` funktioniert also weiterhin.
+
+`config/config.json` ist versioniert (Feineinstellungen); `config/.env`,
+`.env.bak`, `certs/`/`caddy/` sind **lokal** (gitignored, keine Secrets committen).
 
 ## Weg 1 – Image direkt bauen und starten
 

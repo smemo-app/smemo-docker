@@ -148,6 +148,12 @@ Hostname oder IPs, stellt der nächste Lauf das Zertifikat **automatisch neu** a
 `--force` erzwingt das jederzeit. Danach Caddy neu starten:
 `docker compose … up -d --force-recreate caddy`.
 
+`python setup.py` prüft vor der Erzeugung, ob in `certs/` schon Zertifikate
+liegen, und fragt dann nach, ob sie überschrieben werden sollen (Standard:
+**nicht** überschreiben). Ohne Konsole bleiben vorhandene Dateien erhalten,
+`--force-certs` erzwingt ein Neuausstellen; der Caddyfile-Eintrag wird dabei
+immer auf den aktuellen Hostnamen/die IPs gebracht.
+
 ### 3d) Vorhandenes / öffentliches Zertifikat einspielen
 
 Hast du bereits ein Zertifikat (z. B. Let's Encrypt oder ein Firmen-Zertifikat),
@@ -162,6 +168,28 @@ Der Name im Zertifikat muss zu `SMEMO_PUBLIC_HOST` passen. Ein öffentlich
 vertrauenswürdiges Zertifikat **erspart die CA-Installation** auf den Geräten –
 setzt aber eine öffentliche Domain voraus (für `smemo.lan`/private IPs gibt es
 kein öffentliches Zertifikat).
+
+Der Setup-Assistent prüft ein vorhandenes Zertifikat und übernimmt es direkt –
+inklusive Besitzer/Rechten (`server.key` 0600) und Prüfung der SAN-Einträge:
+
+```bash
+python setup.py --mode lan --cert custom \
+  --cert-file /pfad/fullchain.pem --key-file /pfad/privkey.pem
+```
+
+Geprüft werden die Passung Zertifikat/Schlüssel, das Ablaufdatum (abgelaufen =
+Abbruch) und Hostname/IPs in `subjectAltName`. Ein passwortgeschützter Schlüssel
+wird abgelehnt, weil Caddy einen unverschlüsselten PEM-Schlüssel erwartet.
+
+**Let's Encrypt (ACME):** `python setup.py --mode lan --cert acme --acme-email
+mail@example.org` schreibt das ACME-`Caddyfile` und zusätzlich
+`docker-compose.acme.yml` (veröffentlicht Port 80 für die HTTP-01-Prüfung).
+Voraussetzung ist eine öffentliche Domain, die auf den Server zeigt; Start:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.tls.yml \
+  -f docker-compose.acme.yml --profile lan up -d
+```
 
 ### 3e) Zugriff über die IP-Adresse (ohne DNS-Namen)
 

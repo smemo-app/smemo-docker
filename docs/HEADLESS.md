@@ -171,25 +171,32 @@ docker compose exec -T ollama ollama pull llama3.1:8b   # falls LLM gewünscht
 
 ### `PermissionError: /config/.env`
 
-Wird `setup.py` mit `sudo` ausgeführt, entsteht `config/.env` als `root:root 0600`.
-Der API-Container läuft als UID/GID `10001` und kann die Datei dann nicht lesen.
-Rechte korrigieren und API neu starten:
+Der API-Container läuft als UID/GID `10001` und muss `config/.env` lesen können.
+Ältere Stände haben die Datei per `sudo` als `root` (oder als `10001`) hinterlassen
+– dann scheitert entweder der Containerstart oder ein späterer `setup.py`-Lauf
+ohne `sudo`.
+
+`python setup.py` prüft die Rechte **vor** dem Schreiben und nennt Besitzer,
+Modus und den passenden `chown`-Befehl, z. B.:
 
 ```bash
-cd /home/smsmo/smemo-docker
-sudo chown 10001:10001 config/.env
-sudo chmod 600 config/.env
-sudo docker compose up -d --force-recreate --wait api
+sudo chown -R smsmo: /home/smsmo/smemo-docker/config
 ```
 
-Prüfen:
+Aktuelles Verhalten:
+
+* `.env` (mit Secrets): `0600`, Eigentümer = aufrufender Benutzer
+* `config/.env` (ohne Secrets): `0644`, damit UID 10001 sie lesen kann
+* als root: Dateien gehören dem Eigentümer des Projektordners (unter `sudo`
+  `$SUDO_USER`) – ein späterer Lauf ohne `sudo` funktioniert also weiterhin;
+  gehört der Ordner selbst root, erhält `config/.env` `10001:10001` mit `0640`
+
+Rechte prüfen und die API neu starten:
 
 ```bash
-sudo ls -l config/.env
-# -rw------- 1 10001 10001 ... config/.env
+ls -l .env config/.env
+docker compose up -d --force-recreate --wait api
 ```
-
-Ab dem aktuellen Setup-Stand setzt `setup.py` die Rechte automatisch richtig.
 
 ## 5. Tests und Prüfungen
 
