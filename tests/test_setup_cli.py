@@ -674,6 +674,7 @@ def test_collect_answers_interactive_lan_without_tls(
     yes_answers = iter([False, False, False])  # kein TLS, kein admin/admin, keine Konto-Sperre
     monkeypatch.setattr(setup, "ask_yes", lambda label, default=True: next(yes_answers))
     monkeypatch.setattr(setup, "ask_ip_list", lambda label, default: ["192.168.1.20"])
+    monkeypatch.setattr(setup, "_gpu_available", lambda: False)
 
     answers = setup.collect_answers({}, args, interactive=True)
 
@@ -702,6 +703,7 @@ def test_collect_answers_interactive_lan_with_tls(
     monkeypatch.setattr(setup, "ask_yes", lambda label, default=True: next(yes_answers))
     monkeypatch.setattr(setup, "ask_hostname", lambda label, default: "smemo.lan")
     monkeypatch.setattr(setup, "ask_ip_list", lambda label, default: [])
+    monkeypatch.setattr(setup, "_gpu_available", lambda: False)
 
     answers = setup.collect_answers({}, args, interactive=True)
 
@@ -837,4 +839,92 @@ def test_print_summary_shows_autostart(
 
     assert code == 0
     assert "Autostart: Autostart eingerichtet: Test" in capsys.readouterr().out
+
+
+def _gpu_answers(setup, *, gpu: bool):
+    return setup.Answers(
+        port=8080,
+        lan=False,
+        host="smemo.lan",
+        ips=(),
+        tls_port=8443,
+        http_extra=False,
+        admin_password="",
+        allow_default_admin=False,
+        cert_mode="local",
+        acme_email="",
+        gpu=gpu,
+    )
+
+
+def test_answers_gpu_flags_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    setup = load_setup_module()
+    monkeypatch.setattr(setup, "_gpu_available", lambda: True)
+
+    gpu = setup.collect_answers(
+        {},
+        setup.build_parser().parse_args(["--yes", "--gpu", "--mode", "local"]),
+        interactive=False,
+    )
+    cpu = setup.collect_answers(
+        {},
+        setup.build_parser().parse_args(["--yes", "--cpu", "--mode", "local"]),
+        interactive=False,
+    )
+    env_gpu = setup.collect_answers(
+        {"SMEMO_GPU": "1"}, setup.build_parser().parse_args(["--yes"]), interactive=False
+    )
+
+    assert gpu.gpu is True
+    assert cpu.gpu is False
+    assert env_gpu.gpu is True
+
+
+def test_gpu_without_hardware_falls_back(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup = load_setup_module()
+    monkeypatch.setattr(setup, "_gpu_available", lambda: False)
+
+    answers = setup.collect_answers(
+        {}, setup.build_parser().parse_args(["--yes", "--gpu"]), interactive=False
+    )
+
+    assert answers.gpu is False
+    assert "Keine NVIDIA-GPU" in capsys.readouterr().out
+
+
+def test_build_env_gpu_keys() -> None:
+    setup = load_setup_module()
+
+    values = setup.build_env({}, _gpu_answers(setup, gpu=True), "token")
+
+    assert values["SMEMO_GPU"] == "1"
+    assert values["SMEMO_WHISPER_DEVICE"] == "cuda"
+    assert values["SMEMO_WHISPER_COMPUTE_TYPE"] == "float16"
+
+    cpu_values = setup.build_env({}, _gpu_answers(setup, gpu=False), "token")
+    assert cpu_values["SMEMO_GPU"] == "0"
+    assert cpu_values["SMEMO_WHISPER_DEVICE"] == "cpu"
+    assert cpu_values["SMEMO_WHISPER_COMPUTE_TYPE"] == "int8"
+
+
+def test_compose_start_command_gpu() -> None:
+    setup = load_setup_module()
+
+    command = setup.compose_start_command(_gpu_answers(setup, gpu=True))
+
+    assert command == (
+        "docker compose -f docker-compose.yml -f docker-compose.gpu.yml "
+        "up -d --build"
+    )
+
+
+def test_print_summary_shows_hardware(capsys: pytest.CaptureFixture[str]) -> None:
+    setup = load_setup_module()
+
+    code = setup.print_summary(_gpu_answers(setup, gpu=True), "token", False, [])
+
+    assert code == 0
+    assert "Hardware: GPU (NVIDIA/CUDA, float16)" in capsys.readouterr().out
 

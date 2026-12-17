@@ -45,6 +45,8 @@ RUN --mount=type=secret,id=git_token,required=false \
  && rm -rf /src/.git
 
 FROM ${PYTHON_IMAGE} AS base
+# GPU-Support: mit SMEMO_CUDA=1 werden cuBLAS/cuDNN für CTranslate2 installiert.
+ARG SMEMO_CUDA=0
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -63,7 +65,13 @@ RUN groupadd --gid 10001 smemo \
 WORKDIR /app
 
 COPY --from=src /src/backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+ && if [ "$SMEMO_CUDA" = "1" ]; then \
+      pip install --no-cache-dir "nvidia-cublas-cu12>=12.1,<13" "nvidia-cudnn-cu12>=9,<10"; \
+    fi
+
+# Gemeinsame Bibliotheks-Pfade der NVIDIA-Wheels (nur bei CUDA-Installation gefüllt).
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib
 
 COPY --from=src /src/backend/app ./app
 COPY --from=src /src/backend/config.json ./config.json

@@ -92,6 +92,9 @@ services:
       FORWARDED_ALLOW_IPS: ${SMEMO_FORWARDED_ALLOW_IPS:-127.0.0.1}
       # Vom Setup gesetzt (Umgebung schlägt backend/config.json)
       SMEMO_WHISPER_MODEL: ${SMEMO_WHISPER_MODEL:-/models/whisper/small}
+      # Hardware fuer Whisper: CPU (int8) oder GPU (cuda/float16).
+      SMEMO_WHISPER_DEVICE: ${SMEMO_WHISPER_DEVICE:-cpu}
+      SMEMO_WHISPER_COMPUTE_TYPE: ${SMEMO_WHISPER_COMPUTE_TYPE:-int8}
       SMEMO_OLLAMA_MODEL: ${SMEMO_OLLAMA_MODEL:-llama3.1:8b}
       SMEMO_LLM_BACKEND: ${SMEMO_LLM_BACKEND:-ollama}
       SMEMO_DB_ENGINE: ${SMEMO_DB_ENGINE:-sqlite}

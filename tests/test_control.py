@@ -45,6 +45,7 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> FakeRunner:
     fake = FakeRunner()
     monkeypatch.setattr(control.subprocess, "run", fake)
     monkeypatch.setattr(control.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(control, "gpu_available", lambda: False)
     monkeypatch.setattr(control, "_health", lambda env: (True, "http://127.0.0.1:8099"))
     return fake
 
@@ -73,6 +74,8 @@ def test_start_builds_compose_command(root: Path, runner: FakeRunner) -> None:
     assert command[8] == str(control.DEFAULT_TIMEOUT)
     assert cwd == str(root)
     assert "--profile" not in command
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_WHISPER_DEVICE"] == "cpu"
 
 
 def test_start_build_and_lan_profile(root: Path, runner: FakeRunner) -> None:
@@ -257,3 +260,97 @@ def test_interactive_menu_can_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
     monkeypatch.setattr("builtins.input", lambda prompt="": "0")
     assert control.main([]) == 0
+
+
+def test_gpu_available_detects_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control.sys, "platform", "linux")
+    monkeypatch.setattr(control.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+
+    class Result:
+        returncode = 0
+        stdout = "GPU 0: NVIDIA GeForce RTX 3060 (12GB)\n"
+
+    monkeypatch.setattr(control.subprocess, "run", lambda *args, **kwargs: Result())
+
+    assert control.gpu_available() is True
+
+
+def test_gpu_available_without_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control.shutil, "which", lambda name: None)
+    assert control.gpu_available() is False
+
+
+def test_resolve_hardware_asks_only_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = SimpleNamespace(hardware=None)
+
+    def fail(default: str) -> str:  # pragma: no cover - darf nicht aufgerufen werden
+        raise AssertionError("Hardware-Frage darf ohne GPU nicht erscheinen")
+
+    monkeypatch.setattr(control, "gpu_available", lambda: False)
+    monkeypatch.setattr(control, "ask_hardware", fail)
+    assert (
+        control.resolve_hardware(args, {}, interactive=True, dry_run=False, ask=True)
+        == "cpu"
+    )
+
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(control, "ask_hardware", lambda default: "gpu")
+    assert (
+        control.resolve_hardware(args, {}, interactive=True, dry_run=False, ask=True)
+        == "gpu"
+    )
+
+
+def test_start_gpu_adds_override_and_env(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / "docker-compose.gpu.yml").write_text("services: {}\n", encoding="utf-8")
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+
+    assert _run(root, "start", "--gpu") == 0
+
+    command, _ = runner.calls[0]
+    assert str(root / "docker-compose.gpu.yml") in command
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_WHISPER_DEVICE"] == "cuda"
+    assert runner.envs[0]["SMEMO_WHISPER_COMPUTE_TYPE"] == "float16"
+    assert runner.envs[0]["SMEMO_GPU"] == "1"
+
+
+def test_start_gpu_without_gpu_falls_back(
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _run(root, "start", "--gpu") == 0
+
+    command, _ = runner.calls[0]
+    assert "docker-compose.gpu.yml" not in " ".join(command)
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_WHISPER_DEVICE"] == "cpu"
+    assert "--gpu angefordert" in capsys.readouterr().err
+
+
+def test_start_cpu_sets_device_env(root: Path, runner: FakeRunner) -> None:
+    assert _run(root, "start", "--cpu") == 0
+
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_WHISPER_DEVICE"] == "cpu"
+    assert runner.envs[0]["SMEMO_WHISPER_COMPUTE_TYPE"] == "int8"
+    assert runner.envs[0]["SMEMO_GPU"] == "0"
+
+
+def test_service_command_and_unit_include_gpu(root: Path) -> None:
+    (root / "docker-compose.gpu.yml").write_text("services: {}\n", encoding="utf-8")
+
+    command = control.service_command(
+        root, docker="/usr/bin/docker", mode="local", gpu=True
+    )
+    assert str(root / "docker-compose.gpu.yml") in command
+
+    unit = control.systemd_unit(root, docker="/usr/bin/docker", mode="lan", gpu=True)
+    assert "docker-compose.gpu.yml" in unit
+    assert "--profile" in unit

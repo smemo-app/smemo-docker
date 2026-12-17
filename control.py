@@ -6,6 +6,8 @@ Beispiele::
     python control.py                     # interaktives Menue (Konsole)
     python control.py start               # startet mit der Betriebsart aus .env
     python control.py start --lan         # startet mit LAN + TLS (Caddy)
+    python control.py start --gpu         # NVIDIA-GPU (nur wenn erkannt)
+    python control.py start --cpu         # CPU (int8)
     python control.py start --lan-http    # LAN ohne TLS (nur Debug)
     python control.py update --yes        # git pull (aktueller Branch) + Rebuild
     python control.py service install     # Autostart beim Hochfahren/Anmelden
@@ -14,6 +16,8 @@ Der Compose-Ordner wird über ``--root``, ``SMEMO_ROOT``, das aktuelle
 Verzeichnis oder ``/install/smemo`` gefunden. Die Betriebsart kommt aus
 ``SMEMO_LAN_BIND``/``SMEMO_PUBLIC_ORIGIN``/``SMEMO_BIND_ADDRESS`` in der
 ``.env`` – oder direkt über ``--mode``/``--lan``/``--lan-http``/``--local``.
+Die Hardware (CPU/GPU) kommt aus ``SMEMO_GPU``/``SMEMO_WHISPER_DEVICE`` oder
+``--gpu``/``--cpu``; GPU wird nur angeboten, wenn ``nvidia-smi`` sie meldet.
 """
 
 from __future__ import annotations
@@ -48,6 +52,15 @@ MODE_CHOICES = (
     ("1", LOCAL_MODE, "nur lokal (Loopback)"),
     ("2", LAN_HTTP_MODE, "LAN ohne TLS (HTTP, nur Debug)"),
     ("3", LAN_TLS_MODE, "LAN/Netz mit TLS (Caddy, empfohlen)"),
+)
+
+#: Hardware (wird nur angeboten, wenn eine NVIDIA-GPU erkannt wurde).
+HARDWARE_CPU = "cpu"
+HARDWARE_GPU = "gpu"
+GPU_COMPOSE_NAME = "docker-compose.gpu.yml"
+HARDWARE_CHOICES = (
+    ("1", HARDWARE_CPU, "CPU (int8)"),
+    ("2", HARDWARE_GPU, "GPU (NVIDIA/CUDA, float16)"),
 )
 
 #: Autostart-Dienst
@@ -179,7 +192,80 @@ def mode_label(mode: str) -> str:
     return mode
 
 
-def ask_mode(default: str) -> str:
+def gpu_available() -> bool:
+    """NVIDIA-GPU auf dem Host verfügbar? (nur dann wird GPU angeboten)
+
+    Erkannt über ``nvidia-smi -L`` (Windows/Linux). macOS hat kein CUDA;
+    im Installer-Container fehlt ``nvidia-smi`` – dort wird GPU daher nicht
+    angeboten (bewusst: der Host-Wert ist maßgeblich).
+    """
+    if sys.platform == "darwin":
+        return False
+    executable = shutil.which("nvidia-smi")
+    if not executable:
+        return False
+    try:
+        result = subprocess.run(
+            [executable, "-L"], capture_output=True, text=True, check=False
+        )
+    except OSError:  # pragma: no cover - Treiber-/Pfadproblem
+        return False
+    return int(result.returncode) == 0 and "GPU" in str(result.stdout)
+
+
+def hardware_from_env(env: Mapping[str, str]) -> str:
+    """Hardware aus der ``.env`` ableiten (``SMEMO_GPU``/``whisper_device``)."""
+    flag = (env.get("SMEMO_GPU") or "").strip().lower()
+    if flag in {"1", "true", "ja", "yes", "on"}:
+        return HARDWARE_GPU
+    if (env.get("SMEMO_WHISPER_DEVICE") or "").strip().lower() == "cuda":
+        return HARDWARE_GPU
+    return HARDWARE_CPU
+
+
+def ask_hardware(default: str) -> str:
+    """Hardware interaktiv abfragen (nur aufrufen, wenn GPU verfügbar ist)."""
+    if not sys.stdin.isatty():
+        return default
+    print("Hardware")
+    for key, value, label in HARDWARE_CHOICES:
+        print(f"  {key}) {label}" + (" (Standard)" if value == default else ""))
+    while True:
+        try:
+            raw = input("Auswahl: ").strip()
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise ControlError("Abgebrochen.") from exc
+        if not raw:
+            return default
+        for key, value, _ in HARDWARE_CHOICES:
+            if raw == key:
+                return value
+        print("[!] Bitte 1 oder 2 eingeben.")
+
+
+def resolve_hardware(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    *,
+    interactive: bool,
+    dry_run: bool,
+    ask: bool,
+) -> str:
+    """Hardware aus Flags/.env/Dialog bestimmen (GPU nur bei Erkennung)."""
+    available = gpu_available()
+    explicit = getattr(args, "hardware", None)
+    if explicit == HARDWARE_GPU and not available:
+        print(
+            "[!] --gpu angefordert, aber keine NVIDIA-GPU erkannt – nutze CPU.",
+            file=sys.stderr,
+        )
+        explicit = HARDWARE_CPU
+    if explicit:
+        return explicit
+    default = hardware_from_env(env)
+    if ask and interactive and available and not dry_run:
+        return ask_hardware(default)
+    return default
     """Betriebsart interaktiv abfragen (1 lokal, 2 LAN ohne TLS, 3 LAN/TLS)."""
     if not sys.stdin.isatty():
         return default
@@ -210,26 +296,44 @@ def compose_prefix(docker: str, files: Sequence[Path], *, lan: bool) -> list[str
 
 
 def compose_files(
-    root: Path, requested: Sequence[str] | None, *, mode: str
+    root: Path,
+    requested: Sequence[str] | None,
+    *,
+    mode: str,
+    gpu: bool = False,
 ) -> list[Path]:
-    """Compose-Dateien: Standard, ``--file``-Overrides und TLS-Override."""
+    """Compose-Dateien: Standard, ``--file``-Overrides, TLS- und GPU-Override."""
     files = resolve_files(root, requested)
     if mode == LAN_TLS_MODE:
         for name in (TLS_COMPOSE_NAME, ACME_COMPOSE_NAME):
             extra = root / name
             if extra.is_file() and extra.resolve() not in files:
                 files.append(extra.resolve())
+    if gpu:
+        extra = root / GPU_COMPOSE_NAME
+        if extra.is_file() and extra.resolve() not in files:
+            files.append(extra.resolve())
     return files
 
 
-def compose_env(env: Mapping[str, str], *, mode: str) -> dict[str, str]:
-    """Umgebung für den Compose-Aufruf (Bind-Adresse passend zur Betriebsart)."""
+def compose_env(
+    env: Mapping[str, str], *, mode: str, hardware: str = ""
+) -> dict[str, str]:
+    """Umgebung für den Compose-Aufruf (Bind-Adresse und Hardware)."""
     overrides = dict(os.environ)
     if mode == LAN_HTTP_MODE:
         overrides["SMEMO_BIND_ADDRESS"] = "0.0.0.0"
     else:
         # Loopback: nur lokal erreichbar (LAN/TLS übernimmt der Caddy-Proxy).
         overrides["SMEMO_BIND_ADDRESS"] = "127.0.0.1"
+    if hardware == HARDWARE_GPU:
+        overrides["SMEMO_GPU"] = "1"
+        overrides["SMEMO_WHISPER_DEVICE"] = "cuda"
+        overrides["SMEMO_WHISPER_COMPUTE_TYPE"] = "float16"
+    elif hardware == HARDWARE_CPU:
+        overrides["SMEMO_GPU"] = "0"
+        overrides["SMEMO_WHISPER_DEVICE"] = "cpu"
+        overrides["SMEMO_WHISPER_COMPUTE_TYPE"] = "int8"
     for key, value in env.items():
         if key.startswith("SMEMO_"):
             overrides.setdefault(key, value)
@@ -313,10 +417,10 @@ def service_dir(root: Path) -> Path:
 
 
 def service_command(
-    root: Path, *, docker: str, mode: str, timeout: int = 600
+    root: Path, *, docker: str, mode: str, gpu: bool = False, timeout: int = 600
 ) -> list[str]:
     """Compose-Befehl, den der Autostart ausführt (ohne Rückfragen)."""
-    files = compose_files(root, None, mode=mode)
+    files = compose_files(root, None, mode=mode, gpu=gpu)
     prefix = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
     return [*prefix, "up", "-d", "--wait", "--wait-timeout", str(timeout)]
 
@@ -333,11 +437,12 @@ def _systemd_quote(value: object) -> str:
 
 
 def windows_start_script(
-    root: Path, *, python_exe: str, docker: str, mode: str
+    root: Path, *, python_exe: str, docker: str, mode: str, gpu: bool = False
 ) -> str:
     """PowerShell-Skript: Docker Desktop starten (falls nötig), dann Smemo."""
     control_py = root / "control.py"
     log = service_dir(root) / "autostart.log"
+    hardware_flag = "--gpu" if gpu else "--cpu"
     lines = [
         "# Erzeugt von Smemo (control.py service install).",
         "# Startet Docker Desktop (falls noetig) und danach Smemo.",
@@ -358,7 +463,7 @@ def windows_start_script(
         "  }",
         "}",
         "Set-Location -LiteralPath $root",
-        f"& $python {_ps_quote(control_py)} --root $root start --mode {mode} *>> $log",
+        f"& $python {_ps_quote(control_py)} --root $root start --mode {mode} {hardware_flag} *>> $log",
         "exit $LASTEXITCODE",
     ]
     return "\r\n".join(lines) + "\r\n"
@@ -425,13 +530,14 @@ def windows_task_xml(script: Path) -> str:
         "</Task>\n"
     )
 
-def systemd_unit(root: Path, *, docker: str, mode: str) -> str:
+def systemd_unit(root: Path, *, docker: str, mode: str, gpu: bool = False) -> str:
     """systemd-Unit (``oneshot``): startet Compose bei Systemstart."""
     start = " ".join(
-        _systemd_quote(part) for part in service_command(root, docker=docker, mode=mode)
+        _systemd_quote(part)
+        for part in service_command(root, docker=docker, mode=mode, gpu=gpu)
     )
     stop_parts = [docker, "compose"]
-    for path in compose_files(root, None, mode=mode):
+    for path in compose_files(root, None, mode=mode, gpu=gpu):
         stop_parts += ["-f", str(path)]
     stop_parts.append("down")
     stop = " ".join(_systemd_quote(part) for part in stop_parts)
@@ -457,10 +563,13 @@ def systemd_unit(root: Path, *, docker: str, mode: str) -> str:
     )
 
 
-def launchd_script(root: Path, *, python_exe: str, docker: str, mode: str) -> str:
+def launchd_script(
+    root: Path, *, python_exe: str, docker: str, mode: str, gpu: bool = False
+) -> str:
     """Startskript für launchd (macOS): Docker Desktop starten, dann Smemo."""
     control_py = root / "control.py"
     log = service_dir(root) / "autostart.log"
+    hardware_flag = "--gpu" if gpu else "--cpu"
     return "\n".join(
         [
             "#!/bin/bash",
@@ -475,7 +584,7 @@ def launchd_script(root: Path, *, python_exe: str, docker: str, mode: str) -> st
             "  sleep 4",
             "done",
             'cd "$ROOT" || exit 1',
-            f'"{python_exe}" "{control_py}" --root "$ROOT" start --mode {mode} >>"$LOG" 2>&1',
+            f'"{python_exe}" "{control_py}" --root "$ROOT" start --mode {mode} {hardware_flag} >>"$LOG" 2>&1',
             "exit $?",
         ]
     ) + "\n"
@@ -518,7 +627,13 @@ def _write(path: Path, data: str, *, encoding: str = "utf-8") -> None:
 
 
 def _install_windows(
-    root: Path, *, docker: str, mode: str, python_exe: str, dry_run: bool
+    root: Path,
+    *,
+    docker: str,
+    mode: str,
+    python_exe: str,
+    gpu: bool,
+    dry_run: bool,
 ) -> tuple[bool, str]:
     folder = service_dir(root)
     script = folder / "smemo-start.ps1"
@@ -527,9 +642,15 @@ def _install_windows(
     if dry_run:
         print(f"Skript: {script}")
         print(f"Aufgabe: {SERVICE_TASK_NAME} (Trigger: bei Anmeldung)")
+        print(f"Hardware: {'GPU (CUDA)' if gpu else 'CPU'}")
         print(f"+ {shlex.join(task)}")
         return True, "Probelauf: Aufgabe würde angelegt."
-    _write(script, windows_start_script(root, python_exe=python_exe, docker=docker, mode=mode))
+    _write(
+        script,
+        windows_start_script(
+            root, python_exe=python_exe, docker=docker, mode=mode, gpu=gpu
+        ),
+    )
     # Aufgabenplanung erwartet die XML-Datei als UTF-16 (mit BOM).
     _write(xml, windows_task_xml(script), encoding="utf-16")
     code, output = _run(task, capture=True)
@@ -540,13 +661,14 @@ def _install_windows(
         )
     return True, (
         f"Autostart eingerichtet: Aufgabe '{SERVICE_TASK_NAME}' startet Smemo bei "
-        f"der Anmeldung (Betriebsart {mode_label(mode)}). "
+        f"der Anmeldung (Betriebsart {mode_label(mode)}, "
+        f"Hardware {'GPU' if gpu else 'CPU'}). "
         f"Log: {folder / 'autostart.log'}"
     )
 
 
 def _install_systemd(
-    root: Path, *, docker: str, mode: str, dry_run: bool
+    root: Path, *, docker: str, mode: str, gpu: bool, dry_run: bool
 ) -> tuple[bool, str]:
     user_scope = getattr(os, "geteuid", lambda: 1)() != 0
     base = (
@@ -555,7 +677,7 @@ def _install_systemd(
         else Path("/etc/systemd/system")
     )
     unit_path = base / f"{SERVICE_NAME}.service"
-    unit = systemd_unit(root, docker=docker, mode=mode)
+    unit = systemd_unit(root, docker=docker, mode=mode, gpu=gpu)
     scope = ["systemctl", "--user"] if user_scope else ["systemctl"]
     if dry_run:
         print(f"Unit: {unit_path}")
@@ -583,7 +705,13 @@ def _install_systemd(
 
 
 def _install_launchd(
-    root: Path, *, docker: str, mode: str, python_exe: str, dry_run: bool
+    root: Path,
+    *,
+    docker: str,
+    mode: str,
+    python_exe: str,
+    gpu: bool,
+    dry_run: bool,
 ) -> tuple[bool, str]:
     folder = service_dir(root)
     script = folder / "smemo-start.sh"
@@ -591,9 +719,13 @@ def _install_launchd(
     if dry_run:
         print(f"Skript: {script}")
         print(f"LaunchAgent: {plist}")
+        print(f"Hardware: {'GPU' if gpu else 'CPU'}")
         print(f"+ launchctl load -w {plist}")
         return True, "Probelauf: LaunchAgent würde installiert."
-    _write(script, launchd_script(root, python_exe=python_exe, docker=docker, mode=mode))
+    _write(
+        script,
+        launchd_script(root, python_exe=python_exe, docker=docker, mode=mode, gpu=gpu),
+    )
     try:
         script.chmod(0o755)
     except OSError:  # pragma: no cover - exotische Dateisysteme
@@ -610,6 +742,7 @@ def install_service(
     root: Path,
     *,
     mode: str,
+    gpu: bool = False,
     python_exe: str | None = None,
     dry_run: bool = False,
 ) -> tuple[bool, str]:
@@ -627,14 +760,32 @@ def install_service(
         )
     docker = find_docker()
     python_exe = python_exe or sys.executable or "python"
+    if gpu and not gpu_available():
+        print(
+            "[!] GPU angefordert, aber keine NVIDIA-GPU erkannt – nutze CPU.",
+            file=sys.stderr,
+        )
+        gpu = False
     if kind == "windows":
         return _install_windows(
-            root, docker=docker, mode=mode, python_exe=python_exe, dry_run=dry_run
+            root,
+            docker=docker,
+            mode=mode,
+            python_exe=python_exe,
+            gpu=gpu,
+            dry_run=dry_run,
         )
     if kind == "systemd":
-        return _install_systemd(root, docker=docker, mode=mode, dry_run=dry_run)
+        return _install_systemd(
+            root, docker=docker, mode=mode, gpu=gpu, dry_run=dry_run
+        )
     return _install_launchd(
-        root, docker=docker, mode=mode, python_exe=python_exe, dry_run=dry_run
+        root,
+        docker=docker,
+        mode=mode,
+        python_exe=python_exe,
+        gpu=gpu,
+        dry_run=dry_run,
     )
 
 
@@ -803,6 +954,7 @@ def run_update(
     docker: str,
     env: Mapping[str, str],
     mode: str,
+    gpu: bool = False,
 ) -> int:
     """git pull (aktueller Branch) + Image neu bauen + Container neu starten."""
     dry = bool(getattr(args, "dry_run", False))
@@ -831,7 +983,7 @@ def run_update(
     if not ref:
         ref = git_branch(root) or "main"
     image = (env.get("SMEMO_API_IMAGE") or DEFAULT_API_IMAGE).strip()
-    files = compose_files(root, getattr(args, "file", None), mode=mode)
+    files = compose_files(root, getattr(args, "file", None), mode=mode, gpu=gpu)
     base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
 
     if not getattr(args, "no_build", False):
@@ -862,7 +1014,12 @@ def run_update(
         "--wait-timeout",
         str(DEFAULT_TIMEOUT),
     ]
-    code = _execute(command, root, dry_run=dry, env=compose_env(env, mode=mode))
+    code = _execute(
+        command,
+        root,
+        dry_run=dry,
+        env=compose_env(env, mode=mode, hardware=HARDWARE_GPU if gpu else HARDWARE_CPU),
+    )
     if code != 0:
         raise ControlError(
             "Start nach dem Update fehlgeschlagen (docker compose logs api)."
@@ -955,6 +1112,23 @@ def _common_parser() -> argparse.ArgumentParser:
         action="store_false",
         default=argparse.SUPPRESS,
         help="LAN ohne TLS (HTTP, nur Debug)",
+    )
+    hardware_group = common.add_mutually_exclusive_group()
+    hardware_group.add_argument(
+        "--gpu",
+        dest="hardware",
+        action="store_const",
+        const=HARDWARE_GPU,
+        default=argparse.SUPPRESS,
+        help="GPU (CUDA) verwenden – nur wenn eine NVIDIA-GPU erkannt wird",
+    )
+    hardware_group.add_argument(
+        "--cpu",
+        dest="hardware",
+        action="store_const",
+        const=HARDWARE_CPU,
+        default=argparse.SUPPRESS,
+        help="CPU verwenden (int8)",
     )
     common.add_argument(
         "--yes",
@@ -1094,11 +1268,22 @@ def run(args: argparse.Namespace) -> int:
     ):
         mode = ask_mode(mode)
 
-    files = compose_files(root, getattr(args, "file", None), mode=mode)
+    service_action = getattr(args, "service_action", "")
+    hardware = resolve_hardware(
+        args,
+        env,
+        interactive=sys.stdin.isatty(),
+        dry_run=dry,
+        ask=args.command == "start"
+        or (args.command == "service" and service_action == "install"),
+    )
+    gpu = hardware == HARDWARE_GPU
+
+    files = compose_files(root, getattr(args, "file", None), mode=mode, gpu=gpu)
     docker = find_docker(getattr(args, "docker", None))
     base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
     service = (getattr(args, "service", None) or "").strip() or None
-    run_env = compose_env(env, mode=mode)
+    run_env = compose_env(env, mode=mode, hardware=hardware)
 
     if args.command == "service":
         action = getattr(args, "service_action", "status")
@@ -1106,7 +1291,11 @@ def run(args: argparse.Namespace) -> int:
             if not explicit_mode and sys.stdin.isatty() and not dry:
                 mode = ask_mode(mode)
             ok, message = install_service(
-                root, mode=mode, python_exe=sys.executable, dry_run=dry
+                root,
+                mode=mode,
+                gpu=gpu,
+                python_exe=sys.executable,
+                dry_run=dry,
             )
             print(f"[ok] {message}" if ok else f"[ii] {message}")
             return 0 if ok else 1
@@ -1119,7 +1308,9 @@ def run(args: argparse.Namespace) -> int:
         return 0 if ok else 1
 
     if args.command == "update":
-        return run_update(args, root=root, docker=docker, env=env, mode=mode)
+        return run_update(
+            args, root=root, docker=docker, env=env, mode=mode, gpu=gpu
+        )
 
     if args.command == "diagnose":
         print(f"Projektordner: {root}")
@@ -1129,6 +1320,7 @@ def run(args: argparse.Namespace) -> int:
             f"{'gesetzt' if (env.get('SMEMO_API_TOKEN') or '').strip() else 'FEHLT'}"
         )
         print(f"Betriebsart:   {mode_label(mode)}")
+        print(f"Hardware:      {'GPU (CUDA)' if gpu else 'CPU (int8)'}")
         code = _execute(
             [*base, "ps", "--all"], root, dry_run=dry, env=run_env
         )
@@ -1223,6 +1415,7 @@ def run(args: argparse.Namespace) -> int:
     if args.command == "status" and not dry:
         ok, detail = _health(env)
         print(f"Betriebsart: {mode_label(mode)}")
+        print(f"Hardware:    {'GPU (CUDA)' if gpu else 'CPU (int8)'}")
         print(f"API: {'erreichbar' if ok else 'nicht erreichbar'} – {detail}")
         if not ok:
             print("Tipp: python control.py diagnose   (Status + API-Logs)")
@@ -1235,19 +1428,24 @@ def run(args: argparse.Namespace) -> int:
             print("Container entfernt; Daten- und Modell-Volumes bleiben erhalten.")
     elif args.command == "start" and code == 0 and not dry:
         port = (env.get("SMEMO_PORT") or "8080").strip()
+        hardware_label = "GPU (CUDA)" if gpu else "CPU (int8)"
         if mode == LAN_TLS_MODE:
             host = (env.get("SMEMO_PUBLIC_HOST") or "smemo.lan").strip()
             tls_port = (env.get("SMEMO_TLS_PORT") or "8443").strip()
             print(
-                f"Smemo gestartet (LAN/TLS) – Oberfläche: https://{host}:{tls_port}"
+                f"Smemo gestartet (LAN/TLS, {hardware_label}) – Oberfläche: "
+                f"https://{host}:{tls_port}"
             )
         elif mode == LAN_HTTP_MODE:
             print(
-                f"Smemo gestartet (LAN ohne TLS, nur Debug) – Oberfläche: "
-                f"http://<IP>:{port}"
+                f"Smemo gestartet (LAN ohne TLS, nur Debug, {hardware_label}) – "
+                f"Oberfläche: http://<IP>:{port}"
             )
         else:
-            print(f"Smemo gestartet (nur lokal) – Oberfläche: http://127.0.0.1:{port}")
+            print(
+                f"Smemo gestartet (nur lokal, {hardware_label}) – Oberfläche: "
+                f"http://127.0.0.1:{port}"
+            )
     return code
 
 

@@ -134,6 +134,32 @@ python control.py start --lan-http
 python control.py start --local
 ```
 
+### Hardware: CPU oder GPU
+
+Die Transkription läuft über faster-whisper (CTranslate2). GPU (NVIDIA/CUDA) ist
+optional und wird **nur angeboten, wenn `nvidia-smi` auf dem Host eine GPU
+meldet**:
+
+```bash
+python setup.py --gpu      # GPU nutzen (int8 -> float16)
+python setup.py --cpu      # CPU (int8, Standard)
+python control.py start --gpu      # Start mit GPU
+python control.py start --cpu      # Start mit CPU
+```
+
+* GPU: `setup.py`/`control.py` binden automatisch `docker-compose.gpu.yml` ein
+  (GPU-Reservation für `api` + `ollama`); das api-Image wird mit
+  `SMEMO_CUDA=1` gebaut (cuBLAS/cuDNN für CTranslate2, ca. +1 GB).
+* Voraussetzungen: NVIDIA-Treiber; Linux: `nvidia-container-toolkit`,
+  Windows: Docker Desktop (WSL2) mit GPU-Support. macOS/AMD werden nicht
+  unterstützt.
+* Die Wahl steht in `.env`/`config/config.json` (`SMEMO_GPU`,
+  `SMEMO_WHISPER_DEVICE`, `SMEMO_WHISPER_COMPUTE_TYPE`) und bleibt beim
+  Autostart erhalten (`control.py service install` übernimmt sie).
+* Ist CUDA zur Laufzeit doch nicht nutzbar, fällt die Engine automatisch auf
+  CPU/int8 zurück (Warnung im Log/Logs-Tab). Die Weboberfläche zeigt unter
+  **Einstellungen** „Transkription läuft auf: …“ inklusive CUDA-Verfügbarkeit.
+
 Bei Let's Encrypt schreibt das Setup zusätzlich `docker-compose.acme.yml`
 (veröffentlicht Port 80 für die HTTP-01-Prüfung); Start dann mit
 `-f docker-compose.acme.yml` (siehe Ausgabe am Ende).

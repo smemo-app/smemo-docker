@@ -4,6 +4,7 @@
 Aufruf:
     python setup.py                      # fragt Betriebsart (lokal/LAN) und TLS
     python setup.py --lan                # direkt: LAN mit TLS (Caddy)
+    python setup.py --lan --gpu          # direkt: LAN mit TLS auf NVIDIA-GPU
     python setup.py --lan --no-tls       # direkt: LAN ohne TLS (HTTP, nur Debug)
     python setup.py --lan-http           # wie --lan --no-tls
     python setup.py --check              # Umgebung pruefen, nichts schreiben
@@ -67,6 +68,7 @@ CADDY = ROOT / "caddy"
 CONFIG = ROOT / "config"
 
 COMPOSE_FILE = "docker-compose.yml"
+GPU_COMPOSE_FILE = "docker-compose.gpu.yml"
 ACME_COMPOSE_FILE = "docker-compose.acme.yml"
 IMAGE = "smemo/api:headless"
 
@@ -1302,6 +1304,8 @@ class Answers:
     lan_http: bool = False
     #: Autostart-Dienst einrichten (startet beim Hochfahren/Anmelden).
     service: bool = False
+    #: GPU (CUDA) fuer die Transkription nutzen (nur wenn erkannt).
+    gpu: bool = False
 
     def __post_init__(self) -> None:
         if self.lan and self.lan_http:
@@ -1394,6 +1398,10 @@ def build_env(env: Mapping[str, str], answers: Answers, token: str) -> dict[str,
         "true" if answers.allow_default_admin else "false"
     )
     values["SMEMO_PORT"] = str(answers.port)
+    # Hardware fuer die Transkription: GPU nur mit CUDA-faehigem Image/Compose.
+    values["SMEMO_GPU"] = "1" if answers.gpu else "0"
+    values["SMEMO_WHISPER_DEVICE"] = "cuda" if answers.gpu else "cpu"
+    values["SMEMO_WHISPER_COMPUTE_TYPE"] = "float16" if answers.gpu else "int8"
     # Gilt fuer den Host-Port der API. Nur der Debug-Schalter (oder LAN ohne
     # TLS) gibt die API unverschluesselt im LAN frei.
     values["SMEMO_BIND_ADDRESS"] = "0.0.0.0" if answers.http_extra else "127.0.0.1"
@@ -1601,6 +1609,30 @@ def collect_answers(
         env, args, interactive=interactive, mode=mode
     )
 
+    existing_gpu = (
+        (env.get("SMEMO_GPU") or "").strip().lower()
+        in {"1", "true", "ja", "yes", "on"}
+        or (env.get("SMEMO_WHISPER_DEVICE") or "").strip().lower() == "cuda"
+    )
+    gpu_possible = _gpu_available()
+    hardware = getattr(args, "hardware", None)
+    if hardware is not None:
+        gpu = hardware == "gpu"
+    elif interactive and gpu_possible:
+        gpu = ask_choice(
+            "Hardware",
+            ["CPU (int8)", "GPU (NVIDIA/CUDA, float16)"],
+            "GPU (NVIDIA/CUDA, float16)" if existing_gpu else "CPU (int8)",
+        ).startswith("GPU")
+    else:
+        gpu = existing_gpu
+    if gpu and not gpu_possible:
+        note(
+            "Keine NVIDIA-GPU erkannt (nvidia-smi) - die Transkription laeuft "
+            "auf der CPU."
+        )
+        gpu = False
+
     service = False
     if args.service is not None:
         service = bool(args.service)
@@ -1629,7 +1661,20 @@ def collect_answers(
         acme_email=acme_email,
         lan_http=lan_http,
         service=service,
+        gpu=gpu,
     )
+
+
+def _gpu_available() -> bool:
+    """NVIDIA-GPU auf dem Host? (GPU-Option nur dann anbieten)"""
+    try:
+        import control  # gleicher Ordner wie setup.py
+    except Exception:  # pragma: no cover - z. B. Installer-Image
+        return False
+    try:
+        return bool(control.gpu_available())
+    except Exception:  # noqa: BLE001 - Erkennung darf das Setup nie stoppen
+        return False
 
 
 def _platform_supports_service() -> bool:
@@ -1856,6 +1901,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python setup.py                        # Dialog: lokal/LAN + TLS?\n"
             "  python setup.py --lan                  # direkt: LAN mit TLS\n"
             "  python setup.py --lan --service        # LAN/TLS + Autostart-Dienst\n"
+            "  python setup.py --lan --gpu            # LAN/TLS auf der NVIDIA-GPU\n"
             "  python setup.py --lan --no-tls         # direkt: LAN ohne TLS (Debug)\n"
             "  python setup.py --check\n"
             "  python setup.py --yes --mode local --port 8080\n"
@@ -1892,6 +1938,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-default-admin",
         action="store_true",
         help="Standard-Login admin/admin erlauben (nicht empfohlen)",
+    )
+    hardware_group = parser.add_mutually_exclusive_group()
+    hardware_group.add_argument(
+        "--gpu",
+        dest="hardware",
+        action="store_const",
+        const="gpu",
+        default=None,
+        help="GPU (CUDA) nutzen – nur wenn eine NVIDIA-GPU erkannt wird",
+    )
+    hardware_group.add_argument(
+        "--cpu",
+        dest="hardware",
+        action="store_const",
+        const="cpu",
+        help="CPU (int8) nutzen",
     )
     parser.add_argument(
         "--service",
@@ -2034,6 +2096,8 @@ def compose_start_command(answers: Answers) -> str:
     API direkt auf dem Host-Port frei.
     """
     command = f"docker compose -f {COMPOSE_FILE}"
+    if answers.gpu:
+        command += f" -f {GPU_COMPOSE_FILE}"
     if answers.lan:
         command += " -f docker-compose.tls.yml"
         if answers.cert_mode == "acme":
@@ -2052,6 +2116,10 @@ def print_summary(
     title = "Fertig" if not problems else "Fertig - mit offenen Punkten"
     heading(title)
     print(f"  Betriebsart: {answers.mode}")
+    print(
+        "  Hardware: "
+        + ("GPU (NVIDIA/CUDA, float16)" if answers.gpu else "CPU (int8)")
+    )
     if answers.lan:
         print(f"  Adresse: https://{answers.host}:{answers.tls_port}")
         for ip in answers.ips:
