@@ -16,7 +16,7 @@
   "llm_backend": "ollama",
   "llm_provider": "local",
   "ollama_model": "llama3.1:8b",
-  "ollama_timeout_seconds": 300,
+  "ollama_timeout_seconds": 3600,
   "ollama_num_ctx": 8192,
   "ollama_temperature": 0.2,
   "remote_llm_name": "remote",
