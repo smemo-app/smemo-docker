@@ -107,9 +107,19 @@ Setup vor dem Erzeugen bzw. Überschreiben nach (Standard: **nicht** überschrei
 Ohne Konsole bleiben vorhandene Zertifikate erhalten; `--force-certs` erzwingt
 ein Neuausstellen.
 
+Neu: Das Setup fragt zusätzlich **„Autostart beim Hochfahren/Anmelden“** ab
+(`--service`/`--no-service`). Damit richtet es einen Dienst ein, der Smemo ohne
+Terminal startet – Windows: Aufgabe in der Aufgabenplanung (bei Anmeldung,
+startet Docker Desktop bei Bedarf), Linux: systemd-Unit (`smemo.service`,
+systemd vorhanden), macOS: LaunchAgent. Die erzeugten Dateien liegen unter
+`service/` (gitignored); Details und Log: siehe „Autostart einrichten“ unten.
+Im **Installer-Container** ist das nicht möglich (Host-Dienst) – dort auf dem
+Host `python control.py service install` ausführen.
+
 ```bash
-python setup.py                 # Dialog: lokal/LAN, dann TLS ja/nein
+python setup.py                 # Dialog: lokal/LAN, TLS, Autostart
 python setup.py --lan           # direkt: LAN mit TLS
+python setup.py --lan --service # LAN mit TLS + Autostart beim Hochfahren/Anmelden
 python setup.py --lan --no-tls  # direkt: LAN ohne TLS (nur Debug)
 python setup.py --check         # Umgebung/Rechte prüfen (schreibt nichts)
 python setup.py --dry-run       # geplante Werte anzeigen (Secrets maskiert)
@@ -118,9 +128,10 @@ python setup.py --yes --mode lan --host smemo.lan --ip 192.168.1.20 --cert local
 python setup.py --mode lan --cert custom \
   --cert-file /etc/ssl/fullchain.pem --key-file /etc/ssl/privkey.pem
 # LAN/TLS starten:
-docker compose -f docker-compose.yml -f docker-compose.tls.yml --profile lan up -d --build
+python control.py start --lan
 # LAN ohne TLS (nur Debug) bzw. nur lokal:
-docker compose up -d --build
+python control.py start --lan-http
+python control.py start --local
 ```
 
 Bei Let's Encrypt schreibt das Setup zusätzlich `docker-compose.acme.yml`
@@ -274,19 +285,28 @@ kopiert `docker-compose.yml` dorthin, schreibt die `.env`, baut das api-Image au
 dem geklonten `backend/` und startet die Dienste. Alle Daten liegen in benannten
 Volumes – das Projekt-Verzeichnis dient nur dem Build.
 
-### Start/Stop/Restart mit `control.py`
+### Start/Stop/Update mit `control.py`
 
-Im lokalen Repository (oder im geklonten `/install/smemo`):
+Ohne Unterbefehl startet das Skript ein **Menü** (Konsole): Starten, Stoppen,
+Neustart, Status, Logs, Update, Autostart. Direkt geht alles auch per Parameter:
 
 ```bash
-python control.py status
-python control.py start
-python control.py stop
-python control.py restart
-python control.py diagnose
-python control.py logs -f
-python control.py down
+python control.py                       # interaktives Menü
+python control.py start                 # Betriebsart aus der .env
+python control.py start --lan           # LAN + TLS (Caddy, TLS-Override)
+python control.py start --lan-http      # LAN ohne TLS (nur Debug)
+python control.py start --local         # nur Loopback
+python control.py start --lan --build   # vorher Image bauen
+python control.py stop | restart | status | diagnose | logs -f | down
 ```
+
+Ohne `--mode` fragt `start` interaktiv nach der Betriebsart (1 lokal,
+2 LAN ohne TLS, 3 LAN/TLS); der Vorschlag kommt aus der `.env`. `--mode`
+kennt zusätzlich `lan-tls`/`lan+tls`, `--tls`/`--no-tls` schalten die
+Verschlüsselung. Der Start setzt `SMEMO_BIND_ADDRESS` passend für den Lauf
+(Loopback; `0.0.0.0` nur bei `lan-http`). LAN/TLS nutzt automatisch
+`docker-compose.tls.yml` (und `docker-compose.acme.yml`, falls vorhanden)
+plus Profil `lan`.
 
 Im **Installer-Container** ist das Skript unter `/opt/smemo/control.py` verfügbar:
 
@@ -304,6 +324,28 @@ einem Fehlschlag automatisch die letzten API-Logs; `diagnose` prüft zusätzlich
 `.env`/Token und zeigt Compose-Status + Logs. Das Skript läuft **nicht** im
 normalen API-Container – der hat absichtlich keinen Docker-Socket.
 
+### Autostart einrichten (Smemo läuft immer)
+
+```bash
+python control.py service install            # Betriebsart aus der .env
+python control.py service install --mode lan # LAN/TLS beim Start
+python control.py service status
+python control.py service remove
+```
+
+* **Windows:** Aufgabe **„Smemo“** in der Aufgabenplanung (Trigger: bei
+  Anmeldung, 20 s Verzögerung, kein Zeitlimit). `service/smemo-start.ps1`
+  startet Docker Desktop (falls nötig) und danach Smemo; Ausgabe und Fehler
+  stehen in `service/autostart.log`.
+* **Linux (systemd):** `smemo.service` – systemweit als root, sonst als
+  Benutzer-Unit unter `~/.config/systemd/user`; `enable --now` läuft direkt,
+  `loginctl enable-linger` wird versucht (dauerhaft ohne Anmeldung).
+* **macOS:** LaunchAgent `local.smemo.autostart` (RunAtLoad) mit
+  `service/smemo-start.sh`; Docker Desktop wird bei Bedarf gestartet.
+* Ohne Systemd (z. B. manche NAS/Container) oder im **Installer-Container** ist
+  der Autostart nicht verfügbar – das Setup bzw. `control.py` meldet das klar.
+  Die erzeugten Dateien liegen unter `service/` (gitignored).
+
 > **Privates Projekt-Repo:** dem Installer einen GitHub-Token mit Lesezugriff
 > mitgeben: `-e SMEMO_GIT_TOKEN=<PAT>` (oder `SMEMO_REPO` bereits mit
 > Zugangsdaten). Ohne Token schlägt der Clone fehl.
@@ -318,6 +360,7 @@ normalen API-Container – der hat absichtlich keinen Docker-Socket.
 | `--llm-model` / `--without-llm` | `SMEMO_OLLAMA_MODEL`, `SMEMO_LLM_BACKEND` (`ollama` bzw. `mock`) |
 | `--db` und `--db-*` | `SMEMO_DB_ENGINE`/`_HOST`/`_PORT`/`_NAME`/`_USER`/`_PASSWORD` |
 | `--admin-password` | `SMEMO_ADMIN_INITIAL_PASSWORD` (leer = Backend erzeugt eins und legt es im Daten-Volume ab) |
+| `--service` / `--no-service` | Autostart-Dienst (Windows-Aufgabe, systemd, launchd) – Dateien unter `service/` |
 
 Zusätzlich immer: `SMEMO_API_TOKEN` (zufällig, 48 Zeichen),
 `SMEMO_OLLAMA_URL=http://ollama:11434`.
@@ -367,6 +410,26 @@ Ausführliche Schritt-für-Schritt-Anleitung inkl. eigenem Zertifikat (openssl),
 Compose-Override und CA-Installation je Gerät: **[docs/TLS.md](docs/TLS.md)**.
 
 ## Update
+
+`python control.py update` holt den **aktuellen Git-Branch** (fast-forward,
+kein Branch-Wechsel) und baut das Image neu – damit kommen auch Änderungen aus
+dem Projekt-Repo (smemo-server) auf den neuesten Stand:
+
+```bash
+python control.py update              # fragt vorher nach
+python control.py update --yes        # unbeaufsichtigt (Cron/Task)
+python control.py update --ref dev    # bestimmten Branch/Tag bauen
+python control.py update --no-pull    # nur neu bauen/starten
+python control.py update --no-build   # nur neu starten
+```
+
+Ablauf: `git pull --ff-only` im Compose-Ordner und – falls vorhanden – in
+`/install/smemo` bzw. `SMEMO_SRC`; danach Image-Build (Compose-Build mit
+`SMEMO_REF=<aktueller Branch>` und frischem Git-Clone, bzw. lokales `backend/`
+im Installer) und `up -d --force-recreate --wait`. Lokale Änderungen im Repo
+brechen den Pull mit Hinweis ab (bitte vorher committen/stashen).
+
+Alternative ohne `control.py`:
 
 ```bash
 # Variante Compose (Weg 1): Projekt neu bauen und Container neu starten

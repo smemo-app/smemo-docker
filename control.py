@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
-"""Smemo Docker-Control: start, stop, restart, status, logs und down.
-
-Läuft **auf dem Host** (Docker Engine/Desktop) oder im **Installer-Container**
-(Docker-Socket und Projekt unter ``/install/smemo``). Der normale API-Container
-hat absichtlich keinen Docker-Socket – dort funktioniert das Skript nicht.
+"""Smemo Docker-Control: start, stop, restart, status, logs, down, update, service.
 
 Beispiele::
 
-    python control.py start
-    python control.py start --build
-    python control.py stop
-    python control.py restart
-    python control.py status
-    python control.py logs -f
-    python control.py down --volumes --yes
+    python control.py                     # interaktives Menue (Konsole)
+    python control.py start               # startet mit der Betriebsart aus .env
+    python control.py start --lan         # startet mit LAN + TLS (Caddy)
+    python control.py start --lan-http    # LAN ohne TLS (nur Debug)
+    python control.py update --yes        # git pull (aktueller Branch) + Rebuild
+    python control.py service install     # Autostart beim Hochfahren/Anmelden
 
 Der Compose-Ordner wird über ``--root``, ``SMEMO_ROOT``, das aktuelle
-Verzeichnis oder ``/install/smemo`` gefunden. Die LAN/TLS-Konfiguration wird aus
-``SMEMO_LAN_BIND``/``SMEMO_PUBLIC_ORIGIN`` in der ``.env`` erkannt.
+Verzeichnis oder ``/install/smemo`` gefunden. Die Betriebsart kommt aus
+``SMEMO_LAN_BIND``/``SMEMO_PUBLIC_ORIGIN``/``SMEMO_BIND_ADDRESS`` in der
+``.env`` – oder direkt über ``--mode``/``--lan``/``--lan-http``/``--local``.
 """
 
 from __future__ import annotations
@@ -28,15 +24,38 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+import xml.sax.saxutils as saxutils
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 COMPOSE_NAME = "docker-compose.yml"
+TLS_COMPOSE_NAME = "docker-compose.tls.yml"
+ACME_COMPOSE_NAME = "docker-compose.acme.yml"
 INSTALL_ROOT = Path("/install/smemo")
 DEFAULT_TIMEOUT = 120
 DEFAULT_LOG_LINES = 100
+
+#: Betriebsarten (wie ``setup.py``): ``SC`` = Service Command.
+LOCAL_MODE = "local"
+LAN_TLS_MODE = "lan"
+LAN_HTTP_MODE = "lan-http"
+CLI_MODES = (LOCAL_MODE, LAN_HTTP_MODE, LAN_TLS_MODE, "lan-tls", "lan+tls")
+
+MODE_CHOICES = (
+    ("1", LOCAL_MODE, "nur lokal (Loopback)"),
+    ("2", LAN_HTTP_MODE, "LAN ohne TLS (HTTP, nur Debug)"),
+    ("3", LAN_TLS_MODE, "LAN/Netz mit TLS (Caddy, empfohlen)"),
+)
+
+#: Autostart-Dienst
+SERVICE_NAME = "smemo"
+SERVICE_TASK_NAME = "Smemo"
+SERVICE_DIRNAME = "service"
+SERVICE_LABEL = "local.smemo.autostart"
+DEFAULT_API_IMAGE = "smemo/api:headless"
 
 
 class ControlError(RuntimeError):
@@ -124,6 +143,62 @@ def lan_enabled(env: Mapping[str, str]) -> bool:
     )
 
 
+def mode_from_env(env: Mapping[str, str]) -> str:
+    """Betriebsart aus der ``.env`` ableiten (wie ``setup.py``)."""
+    if lan_enabled(env):
+        return LAN_TLS_MODE
+    if (env.get("SMEMO_BIND_ADDRESS") or "").strip() == "0.0.0.0":
+        return LAN_HTTP_MODE
+    return LOCAL_MODE
+
+
+def resolve_mode(
+    value: str | None, tls: bool | None, env: Mapping[str, str]
+) -> str:
+    """Betriebsart aus ``--mode``/``--tls`` ableiten (sonst ``.env``)."""
+    mode = (value or "").strip()
+    if mode in {"lan-tls", "lan+tls"}:
+        mode = LAN_TLS_MODE
+    if tls is not None:
+        if mode == LOCAL_MODE:
+            raise ControlError("--tls/--no-tls gelten nur im LAN-Betrieb.")
+        if tls and mode == LAN_HTTP_MODE:
+            raise ControlError("--tls passt nicht zu --lan-http.")
+        mode = LAN_TLS_MODE if tls else LAN_HTTP_MODE
+    if not mode:
+        return mode_from_env(env)
+    if mode not in {LOCAL_MODE, LAN_HTTP_MODE, LAN_TLS_MODE}:
+        raise ControlError(f"Unbekannte Betriebsart: {mode}")
+    return mode
+
+
+def mode_label(mode: str) -> str:
+    for _, value, label in MODE_CHOICES:
+        if value == mode:
+            return label
+    return mode
+
+
+def ask_mode(default: str) -> str:
+    """Betriebsart interaktiv abfragen (1 lokal, 2 LAN ohne TLS, 3 LAN/TLS)."""
+    if not sys.stdin.isatty():
+        return default
+    print("Betriebsart")
+    for key, value, label in MODE_CHOICES:
+        print(f"  {key}) {label}" + (" (Standard)" if value == default else ""))
+    while True:
+        try:
+            raw = input("Auswahl: ").strip()
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise ControlError("Abgebrochen.") from exc
+        if not raw:
+            return default
+        for key, value, _ in MODE_CHOICES:
+            if raw == key:
+                return value
+        print("[!] Bitte 1, 2 oder 3 eingeben.")
+
+
 def compose_prefix(docker: str, files: Sequence[Path], *, lan: bool) -> list[str]:
     """Basisaufruf für ``docker compose`` inklusive Dateien und Profil."""
     command = [docker, "compose"]
@@ -132,6 +207,33 @@ def compose_prefix(docker: str, files: Sequence[Path], *, lan: bool) -> list[str
     if lan:
         command += ["--profile", "lan"]
     return command
+
+
+def compose_files(
+    root: Path, requested: Sequence[str] | None, *, mode: str
+) -> list[Path]:
+    """Compose-Dateien: Standard, ``--file``-Overrides und TLS-Override."""
+    files = resolve_files(root, requested)
+    if mode == LAN_TLS_MODE:
+        for name in (TLS_COMPOSE_NAME, ACME_COMPOSE_NAME):
+            extra = root / name
+            if extra.is_file() and extra.resolve() not in files:
+                files.append(extra.resolve())
+    return files
+
+
+def compose_env(env: Mapping[str, str], *, mode: str) -> dict[str, str]:
+    """Umgebung für den Compose-Aufruf (Bind-Adresse passend zur Betriebsart)."""
+    overrides = dict(os.environ)
+    if mode == LAN_HTTP_MODE:
+        overrides["SMEMO_BIND_ADDRESS"] = "0.0.0.0"
+    else:
+        # Loopback: nur lokal erreichbar (LAN/TLS übernimmt der Caddy-Proxy).
+        overrides["SMEMO_BIND_ADDRESS"] = "127.0.0.1"
+    for key, value in env.items():
+        if key.startswith("SMEMO_"):
+            overrides.setdefault(key, value)
+    return overrides
 
 
 def find_docker(explicit: str | None = None) -> str:
@@ -180,6 +282,598 @@ def _health(env: Mapping[str, str]) -> tuple[bool, str]:
         return False, f"{url} ({exc})"
 
 
+# ---------------------------------------------------------------------------
+# Autostart-Dienst (Windows-Aufgabe, systemd, launchd)
+# ---------------------------------------------------------------------------
+def inside_container() -> bool:
+    """Läuft das Skript in einem Container? (Dort ist kein Host-Dienst möglich.)"""
+    return (
+        Path("/.dockerenv").exists()
+        or Path("/run/.containerenv").exists()
+        or os.environ.get("SMEMO_IN_CONTAINER", "").strip() == "1"
+    )
+
+
+def platform_kind() -> str:
+    """Autostart-Plattform: ``windows`` | ``systemd`` | ``launchd`` | ``container``."""
+    if inside_container():
+        return "container"
+    if os.name == "nt":
+        return "windows"
+    if sys.platform == "darwin":
+        return "launchd"
+    if Path("/run/systemd/system").is_dir():
+        return "systemd"
+    return "unsupported"
+
+
+def service_dir(root: Path) -> Path:
+    """Ablage der erzeugten Dienst-Dateien (nicht im Git-Repo)."""
+    return root / SERVICE_DIRNAME
+
+
+def service_command(
+    root: Path, *, docker: str, mode: str, timeout: int = 600
+) -> list[str]:
+    """Compose-Befehl, den der Autostart ausführt (ohne Rückfragen)."""
+    files = compose_files(root, None, mode=mode)
+    prefix = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
+    return [*prefix, "up", "-d", "--wait", "--wait-timeout", str(timeout)]
+
+
+def _ps_quote(value: object) -> str:
+    """Wert als PowerShell-Literal (einfache Anführungszeichen)."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _systemd_quote(value: object) -> str:
+    """Wert für ``ExecStart`` (systemd: doppelte Quotes, % verdoppeln)."""
+    text = str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{text}"'
+
+
+def windows_start_script(
+    root: Path, *, python_exe: str, docker: str, mode: str
+) -> str:
+    """PowerShell-Skript: Docker Desktop starten (falls nötig), dann Smemo."""
+    control_py = root / "control.py"
+    log = service_dir(root) / "autostart.log"
+    lines = [
+        "# Erzeugt von Smemo (control.py service install).",
+        "# Startet Docker Desktop (falls noetig) und danach Smemo.",
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        f"$log = {_ps_quote(log)}",
+        f"$root = {_ps_quote(root)}",
+        f"$docker = {_ps_quote(docker)}",
+        f"$python = {_ps_quote(python_exe)}",
+        '"$(Get-Date -Format o) Autostart: pruefe Docker" | Out-File -LiteralPath $log -Append -Encoding utf8',
+        "& $docker info *> $null",
+        "if ($LASTEXITCODE -ne 0) {",
+        f"  $desktop = Join-Path $env:ProgramFiles {_ps_quote('Docker\\Docker\\Docker Desktop.exe')}",
+        "  if (Test-Path -LiteralPath $desktop) { Start-Process -FilePath $desktop }",
+        "  for ($i = 0; $i -lt 90; $i++) {",
+        "    Start-Sleep -Seconds 4",
+        "    & $docker info *> $null",
+        "    if ($LASTEXITCODE -eq 0) { break }",
+        "  }",
+        "}",
+        "Set-Location -LiteralPath $root",
+        f"& $python {_ps_quote(control_py)} --root $root start --mode {mode} *>> $log",
+        "exit $LASTEXITCODE",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _windows_user() -> str:
+    """Aktueller Windows-Benutzer (``DOMAIN\\Name``) für die Aufgabenplanung."""
+    user = (os.environ.get("USERNAME") or "").strip()
+    domain = (os.environ.get("USERDOMAIN") or "").strip()
+    if user and domain and "\\" not in user:
+        return f"{domain}\\{user}"
+    return user
+
+
+def windows_task_xml(script: Path) -> str:
+    """Aufgabenplanung-XML: bei Anmeldung starten, ohne Zeitlimit."""
+    arguments = (
+        "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass "
+        f'-File "{script}"'
+    )
+    user = _windows_user()
+    principal_user = (
+        f"      <UserId>{saxutils.escape(user)}</UserId>\n" if user else ""
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <RegistrationInfo>\n"
+        "    <Description>Smemo starten (Docker Compose) - erzeugt von control.py</Description>\n"
+        "  </RegistrationInfo>\n"
+        "  <Triggers>\n"
+        "    <LogonTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        "      <Delay>PT20S</Delay>\n"
+        "    </LogonTrigger>\n"
+        "  </Triggers>\n"
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        f"{principal_user}"
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>LeastPrivilege</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <Enabled>true</Enabled>\n"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        "    <Hidden>false</Hidden>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <RestartOnFailure><Interval>PT5M</Interval><Count>3</Count></RestartOnFailure>\n"
+        "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
+        "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <WakeToRun>false</WakeToRun>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        f"      <Command>{saxutils.escape('powershell.exe')}</Command>\n"
+        f"      <Arguments>{saxutils.escape(arguments)}</Arguments>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+def systemd_unit(root: Path, *, docker: str, mode: str) -> str:
+    """systemd-Unit (``oneshot``): startet Compose bei Systemstart."""
+    start = " ".join(
+        _systemd_quote(part) for part in service_command(root, docker=docker, mode=mode)
+    )
+    stop_parts = [docker, "compose"]
+    for path in compose_files(root, None, mode=mode):
+        stop_parts += ["-f", str(path)]
+    stop_parts.append("down")
+    stop = " ".join(_systemd_quote(part) for part in stop_parts)
+    bind = "0.0.0.0" if mode == LAN_HTTP_MODE else "127.0.0.1"
+    return (
+        "[Unit]\n"
+        "Description=Smemo (Docker Compose)\n"
+        "Documentation=https://github.com/smemo-app/smemo-docker\n"
+        "After=network-online.target docker.service\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        f"WorkingDirectory={_systemd_quote(root)}\n"
+        f"Environment=SMEMO_BIND_ADDRESS={bind}\n"
+        f"ExecStart={start}\n"
+        f"ExecStop={stop}\n"
+        "TimeoutStartSec=600\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def launchd_script(root: Path, *, python_exe: str, docker: str, mode: str) -> str:
+    """Startskript für launchd (macOS): Docker Desktop starten, dann Smemo."""
+    control_py = root / "control.py"
+    log = service_dir(root) / "autostart.log"
+    return "\n".join(
+        [
+            "#!/bin/bash",
+            "# Erzeugt von Smemo (control.py service install).",
+            f'ROOT="{root}"',
+            f'LOG="{log}"',
+            'mkdir -p "$(dirname "$LOG")"',
+            'echo "$(date -u +%FT%TZ) Autostart" >>"$LOG"',
+            f'"{docker}" info >/dev/null 2>&1 || open -a Docker',
+            "for _ in $(seq 1 90); do",
+            f'  "{docker}" info >/dev/null 2>&1 && break',
+            "  sleep 4",
+            "done",
+            'cd "$ROOT" || exit 1',
+            f'"{python_exe}" "{control_py}" --root "$ROOT" start --mode {mode} >>"$LOG" 2>&1',
+            "exit $?",
+        ]
+    ) + "\n"
+
+
+def launchd_plist(script: Path) -> str:
+    """LaunchAgent-Plist (macOS): Start beim Anmelden."""
+    log = script.parent / "autostart.log"
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        f"  <key>Label</key><string>{SERVICE_LABEL}</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        f"  <array><string>/bin/bash</string><string>{saxutils.escape(str(script))}</string></array>\n"
+        "  <key>RunAtLoad</key><true/>\n"
+        f"  <key>StandardOutPath</key><string>{saxutils.escape(str(log))}</string>\n"
+        f"  <key>StandardErrorPath</key><string>{saxutils.escape(str(log))}</string>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+
+
+def _run(command: Sequence[str], *, capture: bool = False) -> tuple[int, str]:
+    """Externen Befehl ausführen (ohne Exception bei Rückgabecode != 0)."""
+    try:
+        result = subprocess.run(
+            list(command), capture_output=capture, text=True, check=False
+        )
+    except FileNotFoundError as exc:
+        raise ControlError(f"Befehl nicht gefunden: {command[0]}") from exc
+    return int(result.returncode), str(getattr(result, "stdout", "") or "")
+
+
+def _write(path: Path, data: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data, encoding=encoding)
+
+
+def _install_windows(
+    root: Path, *, docker: str, mode: str, python_exe: str, dry_run: bool
+) -> tuple[bool, str]:
+    folder = service_dir(root)
+    script = folder / "smemo-start.ps1"
+    xml = folder / "smemo-task.xml"
+    task = ["schtasks", "/Create", "/TN", SERVICE_TASK_NAME, "/XML", str(xml), "/F"]
+    if dry_run:
+        print(f"Skript: {script}")
+        print(f"Aufgabe: {SERVICE_TASK_NAME} (Trigger: bei Anmeldung)")
+        print(f"+ {shlex.join(task)}")
+        return True, "Probelauf: Aufgabe würde angelegt."
+    _write(script, windows_start_script(root, python_exe=python_exe, docker=docker, mode=mode))
+    # Aufgabenplanung erwartet die XML-Datei als UTF-16 (mit BOM).
+    _write(xml, windows_task_xml(script), encoding="utf-16")
+    code, output = _run(task, capture=True)
+    if code != 0:
+        raise ControlError(
+            "Aufgabe konnte nicht angelegt werden (schtasks). "
+            f"Ausgabe: {output.strip()[:300]}"
+        )
+    return True, (
+        f"Autostart eingerichtet: Aufgabe '{SERVICE_TASK_NAME}' startet Smemo bei "
+        f"der Anmeldung (Betriebsart {mode_label(mode)}). "
+        f"Log: {folder / 'autostart.log'}"
+    )
+
+
+def _install_systemd(
+    root: Path, *, docker: str, mode: str, dry_run: bool
+) -> tuple[bool, str]:
+    user_scope = getattr(os, "geteuid", lambda: 1)() != 0
+    base = (
+        Path.home() / ".config/systemd/user"
+        if user_scope
+        else Path("/etc/systemd/system")
+    )
+    unit_path = base / f"{SERVICE_NAME}.service"
+    unit = systemd_unit(root, docker=docker, mode=mode)
+    scope = ["systemctl", "--user"] if user_scope else ["systemctl"]
+    if dry_run:
+        print(f"Unit: {unit_path}")
+        print(unit)
+        print(f"+ {shlex.join([*scope, 'daemon-reload'])}")
+        print(f"+ {shlex.join([*scope, 'enable', '--now', f'{SERVICE_NAME}.service'])}")
+        return True, "Probelauf: systemd-Unit würde installiert."
+    _write(unit_path, unit)
+    code, output = _run([*scope, "daemon-reload"], capture=True)
+    if code != 0:
+        raise ControlError(f"systemctl daemon-reload fehlgeschlagen: {output.strip()}")
+    code, output = _run([*scope, "enable", "--now", f"{SERVICE_NAME}.service"], capture=True)
+    if code != 0:
+        raise ControlError(f"systemctl enable fehlgeschlagen: {output.strip()}")
+    hint = ""
+    if user_scope:
+        user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        if user:
+            _run(["loginctl", "enable-linger", user], capture=True)
+        hint = (
+            " (Benutzer-Unit: startet beim Anmelden; ohne Anmeldung dauerhaft nur "
+            "mit aktiver Linger-Funktion)"
+        )
+    return True, f"Autostart eingerichtet: {unit_path}{hint}"
+
+
+def _install_launchd(
+    root: Path, *, docker: str, mode: str, python_exe: str, dry_run: bool
+) -> tuple[bool, str]:
+    folder = service_dir(root)
+    script = folder / "smemo-start.sh"
+    plist = Path.home() / "Library/LaunchAgents" / f"{SERVICE_LABEL}.plist"
+    if dry_run:
+        print(f"Skript: {script}")
+        print(f"LaunchAgent: {plist}")
+        print(f"+ launchctl load -w {plist}")
+        return True, "Probelauf: LaunchAgent würde installiert."
+    _write(script, launchd_script(root, python_exe=python_exe, docker=docker, mode=mode))
+    try:
+        script.chmod(0o755)
+    except OSError:  # pragma: no cover - exotische Dateisysteme
+        pass
+    _write(plist, launchd_plist(script))
+    _run(["launchctl", "unload", str(plist)], capture=True)
+    code, output = _run(["launchctl", "load", "-w", str(plist)], capture=True)
+    if code != 0:
+        raise ControlError(f"launchctl load fehlgeschlagen: {output.strip()}")
+    return True, f"Autostart eingerichtet: {plist} (Betriebsart {mode_label(mode)})"
+
+
+def install_service(
+    root: Path,
+    *,
+    mode: str,
+    python_exe: str | None = None,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Autostart einrichten (Windows-Aufgabe, systemd oder launchd)."""
+    kind = platform_kind()
+    if kind == "container":
+        raise ControlError(
+            "Autostart kann nur auf dem Host eingerichtet werden – im "
+            "Installer-Container ist das nicht möglich. Auf dem Host: "
+            "python control.py service install"
+        )
+    if kind == "unsupported":
+        raise ControlError(
+            "Autostart wird hier nicht unterstützt (Windows, systemd oder macOS)."
+        )
+    docker = find_docker()
+    python_exe = python_exe or sys.executable or "python"
+    if kind == "windows":
+        return _install_windows(
+            root, docker=docker, mode=mode, python_exe=python_exe, dry_run=dry_run
+        )
+    if kind == "systemd":
+        return _install_systemd(root, docker=docker, mode=mode, dry_run=dry_run)
+    return _install_launchd(
+        root, docker=docker, mode=mode, python_exe=python_exe, dry_run=dry_run
+    )
+
+
+def _remove_generated_files(root: Path) -> None:
+    folder = service_dir(root)
+    for name in ("smemo-start.ps1", "smemo-task.xml", "smemo-start.sh"):
+        try:
+            (folder / name).unlink()
+        except OSError:
+            continue
+
+
+def remove_service(
+    *, root: Path | None = None, dry_run: bool = False
+) -> tuple[bool, str]:
+    """Autostart wieder entfernen (Aufgabe/Unit/LaunchAgent + Dateien)."""
+    kind = platform_kind()
+    if kind == "container":
+        raise ControlError("Autostart wird auf dem Host verwaltet, nicht im Container.")
+    if kind == "windows":
+        task = ["schtasks", "/Delete", "/TN", SERVICE_TASK_NAME, "/F"]
+        if dry_run:
+            print(f"+ {shlex.join(task)}")
+            return True, "Probelauf: Aufgabe würde entfernt."
+        code, output = _run(task, capture=True)
+        if root is not None:
+            _remove_generated_files(root)
+        lowered = output.lower()
+        if code != 0 and "cannot find" not in lowered and "nicht" not in lowered:
+            raise ControlError(f"Aufgabe konnte nicht entfernt werden: {output.strip()}")
+        return True, f"Autostart entfernt (Aufgabe '{SERVICE_TASK_NAME}')."
+    if kind == "systemd":
+        user_scope = getattr(os, "geteuid", lambda: 1)() != 0
+        scope = ["systemctl", "--user"] if user_scope else ["systemctl"]
+        unit_path = (
+            Path.home() / ".config/systemd/user" if user_scope else Path("/etc/systemd/system")
+        ) / f"{SERVICE_NAME}.service"
+        if dry_run:
+            print(f"+ {shlex.join([*scope, 'disable', '--now', f'{SERVICE_NAME}.service'])}")
+            print(f"Datei entfernen: {unit_path}")
+            return True, "Probelauf: Unit würde entfernt."
+        _run([*scope, "disable", "--now", f"{SERVICE_NAME}.service"], capture=True)
+        try:
+            unit_path.unlink()
+        except OSError:
+            pass
+        _run([*scope, "daemon-reload"], capture=True)
+        return True, f"Autostart entfernt ({unit_path})."
+    plist = Path.home() / "Library/LaunchAgents" / f"{SERVICE_LABEL}.plist"
+    if dry_run:
+        print(f"+ launchctl unload {plist}")
+        return True, "Probelauf: LaunchAgent würde entfernt."
+    _run(["launchctl", "unload", str(plist)], capture=True)
+    try:
+        plist.unlink()
+    except OSError:
+        pass
+    return True, f"Autostart entfernt ({plist})."
+
+
+def service_status() -> tuple[bool, str]:
+    """Ist der Autostart eingerichtet? (plattformspezifisch geprüft)"""
+    kind = platform_kind()
+    if kind == "container":
+        return False, "Im Container nicht verfügbar (Host-Dienst)."
+    if kind == "unsupported":
+        return False, "Autostart wird auf dieser Plattform nicht unterstützt."
+    if kind == "windows":
+        code, _ = _run(["schtasks", "/Query", "/TN", SERVICE_TASK_NAME], capture=True)
+        if code == 0:
+            return True, f"Autostart aktiv: Aufgabe '{SERVICE_TASK_NAME}' (bei Anmeldung)."
+        return False, "Kein Autostart eingerichtet (Aufgabe fehlt)."
+    if kind == "systemd":
+        user_scope = getattr(os, "geteuid", lambda: 1)() != 0
+        scope = ["systemctl", "--user"] if user_scope else ["systemctl"]
+        code, output = _run(
+            [*scope, "is-enabled", f"{SERVICE_NAME}.service"], capture=True
+        )
+        state = output.strip() or ("enabled" if code == 0 else "disabled")
+        return code == 0, f"systemd: {SERVICE_NAME}.service ist {state}."
+    plist = Path.home() / "Library/LaunchAgents" / f"{SERVICE_LABEL}.plist"
+    if plist.is_file():
+        return True, f"LaunchAgent vorhanden: {plist}."
+    return False, "Kein LaunchAgent eingerichtet."
+
+
+# ---------------------------------------------------------------------------
+# Update: aktueller Git-Branch + Rebuild
+# ---------------------------------------------------------------------------
+def _git(path: Path, *args: str) -> subprocess.CompletedProcess:
+    """Git-Befehl in ``path`` ausführen (ohne Exception bei Rückgabecode != 0)."""
+    try:
+        return subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ControlError("git nicht gefunden – Update braucht Git auf dem Host.") from exc
+
+
+def git_branch(path: Path) -> str | None:
+    """Aktueller Branch (``None`` bei kein Repo oder detached HEAD)."""
+    result = _git(path, "symbolic-ref", "--short", "-q", "HEAD")
+    if int(getattr(result, "returncode", 1)) != 0:
+        return None
+    return str(getattr(result, "stdout", "") or "").strip() or None
+
+
+def git_head(path: Path) -> str:
+    result = _git(path, "rev-parse", "--short", "HEAD")
+    if int(getattr(result, "returncode", 1)) != 0:
+        return ""
+    return str(getattr(result, "stdout", "") or "").strip()
+
+
+def git_dirty(path: Path) -> bool:
+    result = _git(path, "status", "--porcelain")
+    return bool(str(getattr(result, "stdout", "") or "").strip())
+
+
+def pull_current_branch(path: Path, *, dry_run: bool = False) -> str:
+    """Aktuellen Branch per ``git pull --ff-only`` aktualisieren."""
+    branch = git_branch(path)
+    if branch is None:
+        return f"{path}: kein Git-Repository – Pull übersprungen."
+    if dry_run:
+        return f"+ git -C {path} pull --ff-only ({branch})"
+    if git_dirty(path):
+        raise ControlError(
+            f"{path}: lokale Änderungen auf '{branch}' – bitte committen/stashen "
+            "(oder --no-pull nutzen)."
+        )
+    before = git_head(path)
+    result = _git(path, "pull", "--ff-only")
+    if int(result.returncode) != 0:
+        stderr = str(getattr(result, "stderr", "") or "").strip()
+        raise ControlError(
+            f"git pull fehlgeschlagen in {path} ({branch}): {stderr[:300]}"
+        )
+    after = git_head(path)
+    if before and after and before == after:
+        return f"{path}: {branch} bereits aktuell ({after})."
+    return f"{path}: {branch} {before}..{after}."
+
+
+def update_sources(root: Path) -> list[Path]:
+    """Git-Repositories, die ein Update aktualisieren soll."""
+    candidates: list[Path] = [root.resolve()]
+    for value in ((os.environ.get("SMEMO_SRC") or "").strip(), str(INSTALL_ROOT)):
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        if path.is_dir():
+            resolved = path.resolve()
+            if resolved not in candidates:
+                candidates.append(resolved)
+    return [path for path in candidates if (path / ".git").exists()]
+
+
+def run_update(
+    args: argparse.Namespace,
+    *,
+    root: Path,
+    docker: str,
+    env: Mapping[str, str],
+    mode: str,
+) -> int:
+    """git pull (aktueller Branch) + Image neu bauen + Container neu starten."""
+    dry = bool(getattr(args, "dry_run", False))
+    if not getattr(args, "yes", False) and not dry:
+        if not sys.stdin.isatty():
+            raise ControlError(
+                "Ohne Konsole nur mit --yes: python control.py update --yes"
+            )
+        answer = input(
+            "Neueste Version holen, Image bauen und Container neu starten? (j/N) "
+        )
+        if answer.strip().lower() not in {"j", "ja", "y", "yes"}:
+            print("Abgebrochen.")
+            return 1
+
+    if not getattr(args, "no_pull", False):
+        sources = update_sources(root)
+        if not sources:
+            print("[ii] Kein Git-Repository gefunden – Pull übersprungen.")
+        for path in sources:
+            print(f"[i] {pull_current_branch(path, dry_run=dry)}")
+    else:
+        print("[ii] git pull übersprungen (--no-pull).")
+
+    ref = (getattr(args, "ref", None) or env.get("SMEMO_REF") or "").strip()
+    if not ref:
+        ref = git_branch(root) or "main"
+    image = (env.get("SMEMO_API_IMAGE") or DEFAULT_API_IMAGE).strip()
+    files = compose_files(root, getattr(args, "file", None), mode=mode)
+    base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
+
+    if not getattr(args, "no_build", False):
+        local_backend = root / "backend" / "Dockerfile"
+        if local_backend.is_file():
+            build = [docker, "build", "-t", image, str(root / "backend")]
+            build_env = None
+            print(f"[i] Image aus lokalem Backend bauen: {root / 'backend'}")
+        else:
+            build = [*base, "build", "--pull", "api"]
+            build_env = dict(os.environ)
+            build_env["SMEMO_REF"] = ref
+            # CACHEBUST erzwingt den frischen Git-Clone im Image.
+            build_env["SMEMO_CACHEBUST"] = str(int(time.time()))
+            print(f"[i] Image bauen (Projekt-Quelle: {ref}) ...")
+        code = _execute(build, root, dry_run=dry, env=build_env)
+        if code != 0:
+            raise ControlError("Image-Build fehlgeschlagen (Details oben).")
+    else:
+        print("[ii] Build übersprungen (--no-build).")
+
+    command = [
+        *base,
+        "up",
+        "-d",
+        "--force-recreate",
+        "--wait",
+        "--wait-timeout",
+        str(DEFAULT_TIMEOUT),
+    ]
+    code = _execute(command, root, dry_run=dry, env=compose_env(env, mode=mode))
+    if code != 0:
+        raise ControlError(
+            "Start nach dem Update fehlgeschlagen (docker compose logs api)."
+        )
+    if dry:
+        print("[i] Probelauf: Update wuerde jetzt Container neu erzeugen.")
+    else:
+        print("[ok] Update abgeschlossen (aktueller Branch, neues Image).")
+    return code
+
+
 def _common_parser() -> argparse.ArgumentParser:
     """Optionen, die vor oder nach dem Unterbefehl stehen dürfen."""
     common = argparse.ArgumentParser(add_help=False)
@@ -196,21 +890,71 @@ def _common_parser() -> argparse.ArgumentParser:
         "--docker", default=argparse.SUPPRESS, help="Docker-CLI (Default: docker)"
     )
     common.add_argument(
-        "--service", default=argparse.SUPPRESS, help="nur diesen Dienst ansprechen"
+        "--only-service",
+        dest="service",
+        default=argparse.SUPPRESS,
+        help="nur diesen Dienst ansprechen (z. B. api, ollama)",
+    )
+    mode_group = common.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--mode",
+        choices=CLI_MODES,
+        default=argparse.SUPPRESS,
+        help="Betriebsart: local, lan-http (LAN ohne TLS), lan/lan-tls (LAN mit TLS)",
+    )
+    mode_group.add_argument(
+        "--local",
+        dest="mode",
+        action="store_const",
+        const=LOCAL_MODE,
+        default=argparse.SUPPRESS,
+        help="nur lokal (Loopback)",
+    )
+    mode_group.add_argument(
+        "--lan",
+        dest="mode",
+        action="store_const",
+        const=LAN_TLS_MODE,
+        default=argparse.SUPPRESS,
+        help="Compose-Profil 'lan' (LAN mit TLS)",
+    )
+    mode_group.add_argument(
+        "--lan-tls",
+        dest="mode",
+        action="store_const",
+        const=LAN_TLS_MODE,
+        default=argparse.SUPPRESS,
+        help="LAN mit TLS (wie --lan)",
+    )
+    mode_group.add_argument(
+        "--lan-http",
+        dest="mode",
+        action="store_const",
+        const=LAN_HTTP_MODE,
+        default=argparse.SUPPRESS,
+        help="LAN ohne TLS (HTTP, nur Debug)",
+    )
+    mode_group.add_argument(
+        "--no-lan",
+        dest="mode",
+        action="store_const",
+        const=LOCAL_MODE,
+        default=argparse.SUPPRESS,
+        help="kein LAN (nur Loopback)",
     )
     common.add_argument(
-        "--lan",
-        dest="lan",
+        "--tls",
+        dest="tls",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="Compose-Profil 'lan'",
+        help="Verschlüsselung im LAN erzwingen",
     )
     common.add_argument(
-        "--no-lan",
-        dest="lan",
+        "--no-tls",
+        dest="tls",
         action="store_false",
         default=argparse.SUPPRESS,
-        help="kein LAN-Profil",
+        help="LAN ohne TLS (HTTP, nur Debug)",
     )
     common.add_argument(
         "--yes",
@@ -236,15 +980,15 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         epilog=(
             "Beispiele:\n"
-            "  python control.py start --build\n"
-            "  python control.py stop\n"
-            "  python control.py restart\n"
-            "  python control.py status\n"
-            "  python control.py logs -f\n"
-            "  python control.py down\n"
+            "  python control.py                       # interaktives Menue\n"
+            "  python control.py start --lan --build   # LAN/TLS, Image bauen\n"
+            "  python control.py start --lan-http      # LAN ohne TLS (Debug)\n"
+            "  python control.py update --yes          # aktueller Branch + Rebuild\n"
+            "  python control.py service install       # Autostart einrichten\n"
+            "  python control.py stop | restart | status | logs -f | down\n"
         ),
     )
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=False)
 
     start = commands.add_parser("start", help="Container starten", parents=[common])
     start.add_argument("--build", action="store_true", help="Image vorher bauen")
@@ -280,14 +1024,47 @@ def build_parser() -> argparse.ArgumentParser:
     down.add_argument(
         "--volumes", action="store_true", help="zusätzlich alle Volumes löschen"
     )
+
+    update = commands.add_parser(
+        "update",
+        help="aktuellen Git-Branch aktualisieren, Image bauen, Container neu starten",
+        parents=[common],
+    )
+    update.add_argument(
+        "--ref", default=None, help="Projekt-Ref für den Build (Default: aktueller Branch)"
+    )
+    update.add_argument(
+        "--no-pull", action="store_true", help="kein git pull (nur bauen/neu starten)"
+    )
+    update.add_argument(
+        "--no-build", action="store_true", help="kein Image-Build (nur neu starten)"
+    )
+
+    service = commands.add_parser(
+        "service", help="Autostart-Dienst verwalten (install/remove/status)", parents=[common]
+    )
+    service_actions = service.add_subparsers(dest="service_action", required=True)
+    service_actions.add_parser("install", help="Autostart einrichten", parents=[common])
+    service_actions.add_parser("remove", help="Autostart entfernen", parents=[common])
+    service_actions.add_parser("status", help="Autostart-Status anzeigen", parents=[common])
     return parser
-def _execute(command: Sequence[str], root: Path, *, dry_run: bool) -> int:
+
+
+def _execute(
+    command: Sequence[str],
+    root: Path,
+    *,
+    dry_run: bool,
+    env: Mapping[str, str] | None = None,
+) -> int:
     printable = shlex.join(list(command))
     if dry_run:
         print(f"+ cd {shlex.quote(str(root))} && {printable}")
         return 0
     try:
-        return subprocess.run(command, cwd=str(root), check=False).returncode
+        return subprocess.run(
+            command, cwd=str(root), check=False, env=env
+        ).returncode
     except FileNotFoundError as exc:
         raise ControlError(f"Befehl nicht gefunden: {command[0]}") from exc
     except OSError as exc:
@@ -296,11 +1073,12 @@ def _execute(command: Sequence[str], root: Path, *, dry_run: bool) -> int:
 
 def run(args: argparse.Namespace) -> int:
     root = resolve_root(getattr(args, "root", None))
-    files = resolve_files(root, getattr(args, "file", None))
-    docker = find_docker(getattr(args, "docker", None))
     env = read_env(root / ".env")
-    configured_lan = getattr(args, "lan", None)
-    use_lan = configured_lan if configured_lan is not None else lan_enabled(env)
+    dry = bool(getattr(args, "dry_run", False))
+    explicit_mode = (
+        getattr(args, "mode", None) is not None or getattr(args, "tls", None) is not None
+    )
+    mode = resolve_mode(getattr(args, "mode", None), getattr(args, "tls", None), env)
 
     if not (root / ".env").is_file():
         print(
@@ -308,8 +1086,40 @@ def run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    base = compose_prefix(docker, files, lan=use_lan)
+    if (
+        args.command in {"start", "update"}
+        and not explicit_mode
+        and sys.stdin.isatty()
+        and not dry
+    ):
+        mode = ask_mode(mode)
+
+    files = compose_files(root, getattr(args, "file", None), mode=mode)
+    docker = find_docker(getattr(args, "docker", None))
+    base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
     service = (getattr(args, "service", None) or "").strip() or None
+    run_env = compose_env(env, mode=mode)
+
+    if args.command == "service":
+        action = getattr(args, "service_action", "status")
+        if action == "install":
+            if not explicit_mode and sys.stdin.isatty() and not dry:
+                mode = ask_mode(mode)
+            ok, message = install_service(
+                root, mode=mode, python_exe=sys.executable, dry_run=dry
+            )
+            print(f"[ok] {message}" if ok else f"[ii] {message}")
+            return 0 if ok else 1
+        if action == "remove":
+            ok, message = remove_service(root=root, dry_run=dry)
+            print(f"[ok] {message}" if ok else f"[ii] {message}")
+            return 0 if ok else 1
+        ok, message = service_status()
+        print(f"[ok] {message}" if ok else f"[ii] {message}")
+        return 0 if ok else 1
+
+    if args.command == "update":
+        return run_update(args, root=root, docker=docker, env=env, mode=mode)
 
     if args.command == "diagnose":
         print(f"Projektordner: {root}")
@@ -318,15 +1128,13 @@ def run(args: argparse.Namespace) -> int:
             "API-Token:     "
             f"{'gesetzt' if (env.get('SMEMO_API_TOKEN') or '').strip() else 'FEHLT'}"
         )
-        print(f"LAN/TLS:       {'aktiv' if use_lan else 'aus'}")
+        print(f"Betriebsart:   {mode_label(mode)}")
         code = _execute(
-            [*base, "ps", "--all"], root, dry_run=getattr(args, "dry_run", False)
+            [*base, "ps", "--all"], root, dry_run=dry, env=run_env
         )
         print("\n--- API-Logs (letzte 100 Zeilen) ---")
         logs_code = _execute(
-            [*base, "logs", "--tail", "100", "api"],
-            root,
-            dry_run=getattr(args, "dry_run", False),
+            [*base, "logs", "--tail", "100", "api"], root, dry_run=dry, env=run_env
         )
         return code or logs_code
 
@@ -386,41 +1194,113 @@ def run(args: argparse.Namespace) -> int:
         raise ControlError(f"Unbekannter Befehl: {args.command}")
 
     sys.stdout.flush()
-    code = _execute(command, root, dry_run=getattr(args, "dry_run", False))
+    code = _execute(command, root, dry_run=dry, env=run_env)
+    if args.command == "start" and not dry:
+        if mode == LAN_TLS_MODE and not (env.get("SMEMO_PUBLIC_ORIGIN") or "").strip():
+            print(
+                "[!] Für LAN/TLS fehlen SMEMO_PUBLIC_* in .env – zuerst "
+                "python setup.py --lan ausführen.",
+                file=sys.stderr,
+            )
+        if mode == LAN_HTTP_MODE and not (env.get("SMEMO_ALLOWED_HOSTS") or "").strip():
+            print(
+                "[!] SMEMO_ALLOWED_HOSTS ist leer – die API lehnt fremde Host-Header "
+                "ab (python setup.py --lan-http).",
+                file=sys.stderr,
+            )
 
-    if args.command == "start" and code != 0 and not getattr(args, "dry_run", False):
+    if args.command == "start" and code != 0 and not dry:
         print(
             "\nStart fehlgeschlagen – letzte API-Logs (Ursache steht unten):",
             file=sys.stderr,
         )
-        _execute([*base, "logs", "--tail", "80", "api"], root, dry_run=False)
+        _execute([*base, "logs", "--tail", "80", "api"], root, dry_run=False, env=run_env)
         print(
             "Hinweis: python control.py diagnose   (Status + Logs + Env-Prüfung)",
             file=sys.stderr,
         )
 
-    if args.command == "status" and not getattr(args, "dry_run", False):
+    if args.command == "status" and not dry:
         ok, detail = _health(env)
+        print(f"Betriebsart: {mode_label(mode)}")
         print(f"API: {'erreichbar' if ok else 'nicht erreichbar'} – {detail}")
         if not ok:
             print("Tipp: python control.py diagnose   (Status + API-Logs)")
         if code == 0 and not ok:
             code = 1
-    elif args.command == "down" and code == 0 and not getattr(args, "dry_run", False):
+    elif args.command == "down" and code == 0 and not dry:
         if args.volumes:
             print("Container und alle Smemo-Volumes wurden entfernt.")
         else:
             print("Container entfernt; Daten- und Modell-Volumes bleiben erhalten.")
-    elif args.command == "start" and code == 0 and not getattr(args, "dry_run", False):
+    elif args.command == "start" and code == 0 and not dry:
         port = (env.get("SMEMO_PORT") or "8080").strip()
-        print(f"Smemo gestartet – Oberfläche: http://127.0.0.1:{port}")
+        if mode == LAN_TLS_MODE:
+            host = (env.get("SMEMO_PUBLIC_HOST") or "smemo.lan").strip()
+            tls_port = (env.get("SMEMO_TLS_PORT") or "8443").strip()
+            print(
+                f"Smemo gestartet (LAN/TLS) – Oberfläche: https://{host}:{tls_port}"
+            )
+        elif mode == LAN_HTTP_MODE:
+            print(
+                f"Smemo gestartet (LAN ohne TLS, nur Debug) – Oberfläche: "
+                f"http://<IP>:{port}"
+            )
+        else:
+            print(f"Smemo gestartet (nur lokal) – Oberfläche: http://127.0.0.1:{port}")
     return code
 
 
+def interactive_menu(raw: Sequence[str]) -> int:
+    """Ohne Unterbefehl: Menü auf der Konsole (nur mit TTY)."""
+    if not sys.stdin.isatty():
+        print(
+            "[xx] Keine Konsole: Befehl angeben "
+            "(start|stop|restart|status|logs|update|service|down).",
+            file=sys.stderr,
+        )
+        return 2
+    actions: dict[str, tuple[str, list[str]]] = {
+        "1": ("Starten", ["start"]),
+        "2": ("Stoppen", ["stop"]),
+        "3": ("Neustart", ["restart"]),
+        "4": ("Status", ["status"]),
+        "5": ("Logs (API)", ["logs"]),
+        "6": ("Update (aktueller Branch + Rebuild)", ["update"]),
+        "7": ("Autostart installieren", ["service", "install"]),
+        "8": ("Autostart entfernen", ["service", "remove"]),
+        "9": ("Autostart-Status", ["service", "status"]),
+        "0": ("Beenden", []),
+    }
+    while True:
+        print("\n== Smemo-Steuerung ==")
+        for key, (label, _) in actions.items():
+            print(f"  {key}) {label}")
+        try:
+            choice = input("Auswahl [1]: ").strip() or "1"
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice == "0":
+            return 0
+        if choice not in actions:
+            print("[!] Bitte eine Zahl aus der Liste eingeben.")
+            continue
+        label, extra = actions[choice]
+        print(f"\n== {label} ==")
+        code = main([*raw, *extra])
+        if code != 0:
+            print(f"[i] Beendet mit Code {code}.")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
     try:
+        if args.command is None:
+            return interactive_menu(raw)
         return run(args)
     except ControlError as exc:
         print(f"[xx] {exc}", file=sys.stderr)

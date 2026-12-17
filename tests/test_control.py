@@ -14,9 +14,11 @@ class FakeRunner:
     def __init__(self, code: int = 0) -> None:
         self.code = code
         self.calls: list[tuple[list[str], str]] = []
+        self.envs: list[dict[str, str] | None] = []
 
-    def __call__(self, command, *, cwd=None, check=False, **kwargs):
+    def __call__(self, command, *, cwd=None, check=False, env=None, **kwargs):
         self.calls.append((list(command), str(cwd)))
+        self.envs.append(dict(env) if env is not None else None)
         return SimpleNamespace(returncode=self.code)
 
 
@@ -92,7 +94,7 @@ def test_stop_restart_soft_and_logs(root: Path, runner: FakeRunner) -> None:
     assert _run(root, "restart") == 0
     assert "--force-recreate" in runner.calls[-1][0]
 
-    assert _run(root, "logs", "--follow", "--lines", "7", "--service", "ollama") == 0
+    assert _run(root, "logs", "--follow", "--lines", "7", "--only-service", "ollama") == 0
     command = runner.calls[-1][0]
     assert command[-4:] == ["--tail", "7", "-f", "ollama"]
 
@@ -143,3 +145,115 @@ def test_dry_run_does_not_call_docker(
     assert _run(root, "--dry-run", "start") == 0
     assert runner.calls == []
     assert "docker compose" in capsys.readouterr().out
+
+
+def test_start_mode_lan_uses_tls_override_and_loopback(
+    root: Path, runner: FakeRunner
+) -> None:
+    (root / "docker-compose.tls.yml").write_text("services: {}\n", encoding="utf-8")
+
+    assert _run(root, "start", "--mode", "lan") == 0
+
+    command, _ = runner.calls[0]
+    assert str(root / "docker-compose.tls.yml") in command
+    index = command.index("--profile")
+    assert command[index : index + 2] == ["--profile", "lan"]
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_BIND_ADDRESS"] == "127.0.0.1"
+
+
+def test_start_mode_lan_http_sets_bind_address(root: Path, runner: FakeRunner) -> None:
+    assert _run(root, "start", "--lan-http") == 0
+
+    command, _ = runner.calls[0]
+    assert "--profile" not in command
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_BIND_ADDRESS"] == "0.0.0.0"
+
+
+def test_start_mode_from_env_is_local(root: Path, runner: FakeRunner) -> None:
+    assert _run(root, "start") == 0
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_BIND_ADDRESS"] == "127.0.0.1"
+
+
+def test_resolve_mode_variants() -> None:
+    lan_env = {"SMEMO_LAN_BIND": "0.0.0.0"}
+
+    assert control.resolve_mode(None, None, lan_env) == "lan"
+    assert control.resolve_mode("local", None, lan_env) == "local"
+    assert control.resolve_mode("lan", False, lan_env) == "lan-http"
+    assert control.resolve_mode(None, True, lan_env) == "lan"
+    assert control.resolve_mode("lan+tls", None, lan_env) == "lan"
+    assert (
+        control.resolve_mode(None, None, {"SMEMO_BIND_ADDRESS": "0.0.0.0"})
+        == "lan-http"
+    )
+    with pytest.raises(control.ControlError):
+        control.resolve_mode("local", True, lan_env)
+    with pytest.raises(control.ControlError):
+        control.resolve_mode("lan-http", True, lan_env)
+
+
+def test_service_install_windows_dry_run(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control, "platform_kind", lambda: "windows")
+
+    code = control.main(
+        ["--root", str(root), "service", "install", "--dry-run", "--mode", "local"]
+    )
+
+    assert code == 0
+    assert runner.calls == []  # schtasks wird im Probelauf nicht aufgerufen
+    assert not (root / "service").exists()
+
+
+def test_task_xml_and_systemd_unit(root: Path) -> None:
+    xml = control.windows_task_xml(root / "service" / "smemo-start.ps1")
+    assert "<LogonTrigger>" in xml
+    assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml
+    assert "<RestartOnFailure>" in xml
+
+    unit = control.systemd_unit(root, docker="/usr/bin/docker", mode="lan")
+    assert "--profile" in unit and '"lan"' in unit
+    assert "Environment=SMEMO_BIND_ADDRESS=127.0.0.1" in unit
+    assert "WantedBy=multi-user.target" in unit
+
+
+def test_update_dry_run_prints_build_and_up(
+    root: Path, runner: FakeRunner, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = control.main(
+        ["--root", str(root), "update", "--dry-run", "--yes", "--no-pull"]
+    )
+
+    assert code == 0
+    assert all("docker" not in call[0] for call in runner.calls)
+    output = capsys.readouterr().out
+    assert "build --pull api" in output
+    assert "--force-recreate" in output
+
+
+def test_update_requires_yes_without_console(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(False))
+
+    code = control.main(["--root", str(root), "update", "--no-pull", "--no-build"])
+
+    assert code == 2
+    assert runner.calls == []
+
+
+def test_interactive_menu_without_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(False))
+    assert control.main([]) == 2
+
+
+def test_interactive_menu_can_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "0")
+    assert control.main([]) == 0

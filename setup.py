@@ -1300,6 +1300,8 @@ class Answers:
     acme_email: str
     #: LAN ohne TLS (API unverschluesselt erreichbar) - nur Test/Debug.
     lan_http: bool = False
+    #: Autostart-Dienst einrichten (startet beim Hochfahren/Anmelden).
+    service: bool = False
 
     def __post_init__(self) -> None:
         if self.lan and self.lan_http:
@@ -1599,6 +1601,21 @@ def collect_answers(
         env, args, interactive=interactive, mode=mode
     )
 
+    service = False
+    if args.service is not None:
+        service = bool(args.service)
+    elif interactive:
+        service = ask_yes(
+            "Autostart beim Hochfahren/Anmelden einrichten (Smemo laeuft immer)?",
+            False,
+        )
+    if service and not _platform_supports_service():
+        note(
+            "Autostart ist auf diesem System nicht verfügbar (Windows/systemd/macOS "
+            "auf dem Host)."
+        )
+        service = False
+
     return Answers(
         port=port,
         lan=lan,
@@ -1611,7 +1628,20 @@ def collect_answers(
         cert_mode=cert_mode,
         acme_email=acme_email,
         lan_http=lan_http,
+        service=service,
     )
+
+
+def _platform_supports_service() -> bool:
+    """Autostart nur auf dem Host mit bekannter Plattform anbieten."""
+    try:
+        import control  # gleicher Ordner wie setup.py
+    except Exception:  # pragma: no cover - z. B. Installer-Image
+        return False
+    try:
+        return control.platform_kind() in {"windows", "systemd", "launchd"}
+    except Exception:  # noqa: BLE001 - Erkennung darf das Setup nie stoppen
+        return False
 
 
 def resolve_custom_paths(
@@ -1825,6 +1855,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Beispiele:\n"
             "  python setup.py                        # Dialog: lokal/LAN + TLS?\n"
             "  python setup.py --lan                  # direkt: LAN mit TLS\n"
+            "  python setup.py --lan --service        # LAN/TLS + Autostart-Dienst\n"
             "  python setup.py --lan --no-tls         # direkt: LAN ohne TLS (Debug)\n"
             "  python setup.py --check\n"
             "  python setup.py --yes --mode local --port 8080\n"
@@ -1861,6 +1892,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-default-admin",
         action="store_true",
         help="Standard-Login admin/admin erlauben (nicht empfohlen)",
+    )
+    parser.add_argument(
+        "--service",
+        dest="service",
+        action="store_true",
+        default=None,
+        help="Autostart-Dienst einrichten (startet beim Hochfahren/Anmelden)",
+    )
+    parser.add_argument(
+        "--no-service",
+        dest="service",
+        action="store_false",
+        default=None,
+        help="keinen Autostart-Dienst einrichten",
     )
     parser.add_argument(
         "--port",
@@ -1998,7 +2043,11 @@ def compose_start_command(answers: Answers) -> str:
 
 
 def print_summary(
-    answers: Answers, token: str, created_token: bool, problems: list[str]
+    answers: Answers,
+    token: str,
+    created_token: bool,
+    problems: list[str],
+    service_message: str = "",
 ) -> int:
     title = "Fertig" if not problems else "Fertig - mit offenen Punkten"
     heading(title)
@@ -2020,7 +2069,13 @@ def print_summary(
     else:
         print(f"  Adresse: http://127.0.0.1:{answers.port}")
     print(f"  Start:   {compose_start_command(answers)}")
-    print("  Steuern: python control.py start|stop|status|logs")
+    print("  Steuern: python control.py start|stop|status|logs|update|service")
+    if answers.service:
+        print(
+            f"  Autostart: {service_message}"
+            if service_message
+            else "  Autostart: angefordert - siehe Hinweise unten."
+        )
     if created_token:
         print(f"  Token:   {token}")
     if answers.http_extra and not answers.lan_http:
@@ -2041,6 +2096,23 @@ def print_summary(
             warn(problem)
         return 1
     return 0
+
+
+def _enable_autostart(answers: Answers) -> tuple[str, str]:
+    """Autostart-Dienst einrichten (Windows-Aufgabe, systemd oder launchd)."""
+    try:
+        import control  # gleicher Ordner wie setup.py
+    except Exception as exc:  # pragma: no cover - z. B. Installer-Image
+        return "", f"Autostart: control.py nicht verfuegbar ({exc})."
+    try:
+        ok, message = control.install_service(
+            ROOT, mode=answers.mode, python_exe=sys.executable, dry_run=False
+        )
+    except Exception as exc:  # noqa: BLE001 - Setup darf daran nicht scheitern
+        return "", f"Autostart konnte nicht eingerichtet werden: {exc}"
+    if not ok:
+        return "", f"Autostart: {message}"
+    return message, ""
 
 
 def run_setup(args: argparse.Namespace) -> int:
@@ -2078,6 +2150,11 @@ def run_setup(args: argparse.Namespace) -> int:
     if args.dry_run:
         print("\n[i] Probelauf - es wurde nichts geschrieben. Geplante Werte:")
         print(render_env(mask_secrets(values), header=_COMPOSE_HEADER))
+        if answers.service:
+            print(
+                "\n[i] Autostart-Dienst wuerde eingerichtet "
+                "(python control.py service install)."
+            )
         return 0
 
     info("Schreibe Konfiguration ...")
@@ -2105,7 +2182,15 @@ def run_setup(args: argparse.Namespace) -> int:
     except SetupError as exc:
         # Konfiguration ist geschrieben; das Zertifikat fehlt nur noch.
         problems = [str(exc)]
-    return print_summary(answers, token, created_token, problems)
+
+    service_message = ""
+    if answers.service:
+        service_message, service_problem = _enable_autostart(answers)
+        if service_problem:
+            problems.append(service_problem)
+    return print_summary(
+        answers, token, created_token, problems, service_message=service_message
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

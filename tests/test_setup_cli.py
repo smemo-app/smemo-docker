@@ -671,7 +671,7 @@ def test_collect_answers_interactive_lan_without_tls(
     monkeypatch.setattr(setup, "ask_port", lambda label, default: 8081)
     monkeypatch.setattr(setup, "ask_password", lambda existing="": "")
     monkeypatch.setattr(setup, "ask_choice", lambda label, options, default: options[1])
-    yes_answers = iter([False, False])  # kein TLS, kein admin/admin
+    yes_answers = iter([False, False, False])  # kein TLS, kein admin/admin, keine Konto-Sperre
     monkeypatch.setattr(setup, "ask_yes", lambda label, default=True: next(yes_answers))
     monkeypatch.setattr(setup, "ask_ip_list", lambda label, default: ["192.168.1.20"])
 
@@ -698,7 +698,7 @@ def test_collect_answers_interactive_lan_with_tls(
     )
     monkeypatch.setattr(setup, "ask_password", lambda existing="": "")
     monkeypatch.setattr(setup, "ask_choice", ask_choice)
-    yes_answers = iter([True, False, False])  # TLS, kein admin/admin, kein HTTP
+    yes_answers = iter([True, False, False, False])  # TLS, kein admin/admin, kein HTTP, kein Dienst
     monkeypatch.setattr(setup, "ask_yes", lambda label, default=True: next(yes_answers))
     monkeypatch.setattr(setup, "ask_hostname", lambda label, default: "smemo.lan")
     monkeypatch.setattr(setup, "ask_ip_list", lambda label, default: [])
@@ -734,3 +734,107 @@ def test_resolve_interactive_no_arguments_requires_console(
     yes_args = setup.build_parser().parse_args(["--yes"])
     yes_args.arguments_given = True
     assert setup.resolve_interactive(yes_args) is False
+
+def test_answers_service_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    setup = load_setup_module()
+    monkeypatch.setattr(setup, "_platform_supports_service", lambda: True)
+
+    enabled = setup.collect_answers(
+        {},
+        setup.build_parser().parse_args(["--yes", "--service", "--mode", "local"]),
+        interactive=False,
+    )
+    disabled = setup.collect_answers(
+        {},
+        setup.build_parser().parse_args(["--yes", "--no-service"]),
+        interactive=False,
+    )
+    default = setup.collect_answers(
+        {}, setup.build_parser().parse_args(["--yes"]), interactive=False
+    )
+
+    assert enabled.service is True
+    assert disabled.service is False
+    assert default.service is False
+
+
+def test_enable_autostart_reports_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup = load_setup_module()
+    monkeypatch.setattr(setup, "ROOT", tmp_path)
+    import control as docker_control
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("kein Dienst moeglich")
+
+    monkeypatch.setattr(docker_control, "install_service", boom)
+    answers = setup.Answers(
+        port=8080,
+        lan=False,
+        host="smemo.lan",
+        ips=(),
+        tls_port=8443,
+        http_extra=False,
+        admin_password="",
+        allow_default_admin=False,
+        cert_mode="local",
+        acme_email="",
+        service=True,
+    )
+
+    message, problem = setup._enable_autostart(answers)
+
+    assert message == ""
+    assert "kein Dienst moeglich" in problem
+
+
+def test_dry_run_mentions_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    setup = load_setup_module()
+    monkeypatch.setattr(setup, "_platform_supports_service", lambda: True)
+
+    code = setup.main(
+        [
+            "--root",
+            str(tmp_path),
+            "--yes",
+            "--dry-run",
+            "--mode",
+            "local",
+            "--service",
+        ]
+    )
+
+    assert code == 0
+    assert "Autostart-Dienst wuerde" in capsys.readouterr().out
+
+
+def test_print_summary_shows_autostart(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    setup = load_setup_module()
+    answers = setup.Answers(
+        port=8080,
+        lan=False,
+        host="smemo.lan",
+        ips=(),
+        tls_port=8443,
+        http_extra=False,
+        admin_password="",
+        allow_default_admin=False,
+        cert_mode="local",
+        acme_email="",
+        service=True,
+    )
+
+    code = setup.print_summary(
+        answers, "token", False, [], service_message="Autostart eingerichtet: Test"
+    )
+
+    assert code == 0
+    assert "Autostart: Autostart eingerichtet: Test" in capsys.readouterr().out
+
