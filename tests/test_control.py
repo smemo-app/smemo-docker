@@ -262,6 +262,35 @@ def test_interactive_menu_can_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert control.main([]) == 0
 
 
+def test_ask_mode_prompts_and_accepts_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: ``ask_mode`` muss existieren und Eingaben/Standard verarbeiten."""
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
+    answers = iter(["", "7", "3", "2"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    assert control.ask_mode("local") == "local"  # leere Eingabe = Standard
+    assert control.ask_mode("local") == "lan"  # 7 ungültig, dann 3
+    assert control.ask_mode("local") == "lan-http"
+
+
+def test_update_interactive_asks_mode(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Menü-Update (ohne --mode) fragt die Betriebsart ab statt zu crashen."""
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
+    monkeypatch.setattr(control, "ask_mode", lambda default: "lan-http")
+
+    code = control.main(
+        ["--root", str(root), "update", "--yes", "--no-pull", "--no-build"]
+    )
+
+    assert code == 0
+    assert runner.calls
+    assert "--profile" not in runner.calls[-1][0]
+    assert runner.envs[-1] is not None
+    assert runner.envs[-1]["SMEMO_BIND_ADDRESS"] == "0.0.0.0"
+
+
 def test_gpu_available_detects_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(control.sys, "platform", "linux")
     monkeypatch.setattr(control.shutil, "which", lambda name: "/usr/bin/nvidia-smi")

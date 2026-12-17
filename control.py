@@ -266,6 +266,9 @@ def resolve_hardware(
     if ask and interactive and available and not dry_run:
         return ask_hardware(default)
     return default
+
+
+def ask_mode(default: str) -> str:
     """Betriebsart interaktiv abfragen (1 lokal, 2 LAN ohne TLS, 3 LAN/TLS)."""
     if not sys.stdin.isatty():
         return default
