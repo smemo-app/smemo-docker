@@ -554,3 +554,183 @@ def test_handle_certificates_custom_respects_overwrite_answer(
 
     assert problems == []
     assert len(installs) == 1
+def test_mode_from_args_supports_direct_variants() -> None:
+    setup = load_setup_module()
+
+    def mode(argv: list[str]) -> str | None:
+        return setup.mode_from_args(setup.build_parser().parse_args(argv))
+
+    assert mode([]) is None
+    assert mode(["--mode", "local"]) == "local"
+    assert mode(["--mode", "lan-http"]) == "lan-http"
+    assert mode(["--mode", "lan"]) == "lan"
+    assert mode(["--mode", "lan-tls"]) == "lan"
+    assert mode(["--mode", "lan+tls"]) == "lan"
+    assert mode(["--local"]) == "local"
+    assert mode(["--lan"]) == "lan"
+    assert mode(["--lan-tls"]) == "lan"
+    assert mode(["--lan-http"]) == "lan-http"
+    assert mode(["--lan", "--tls"]) == "lan"
+    # "lan" und "lan + tls": ohne TLS ist die LAN-Variante unverschluesselt.
+    assert mode(["--lan", "--no-tls"]) == "lan-http"
+    assert mode(["--mode", "lan", "--no-tls"]) == "lan-http"
+
+    with pytest.raises(setup.SetupError):
+        mode(["--mode", "local", "--tls"])
+    with pytest.raises(setup.SetupError):
+        mode(["--lan-http", "--tls"])
+
+
+def test_mode_from_env_detects_plain_http_lan() -> None:
+    setup = load_setup_module()
+
+    assert setup.mode_from_env({}) == "local"
+    assert setup.mode_from_env({"SMEMO_LAN_BIND": "127.0.0.1"}) == "local"
+    assert setup.mode_from_env({"SMEMO_BIND_ADDRESS": "0.0.0.0"}) == "lan-http"
+    assert setup.mode_from_env({"SMEMO_LAN_BIND": "0.0.0.0"}) == "lan"
+    assert (
+        setup.mode_from_env({"SMEMO_PUBLIC_ORIGIN": "https://smemo.lan:8443"}) == "lan"
+    )
+
+
+def test_build_env_lan_http_is_plain_http() -> None:
+    setup = load_setup_module()
+    answers = setup.Answers(
+        port=8080,
+        lan=False,
+        host="smemo.lan",
+        ips=("192.168.1.20",),
+        tls_port=8443,
+        http_extra=True,
+        admin_password="",
+        allow_default_admin=False,
+        cert_mode="local",
+        acme_email="",
+        lan_http=True,
+    )
+
+    values = setup.build_env({}, answers, "token")
+
+    assert answers.mode == "lan-http"
+    assert values["SMEMO_BIND_ADDRESS"] == "0.0.0.0"
+    assert values["SMEMO_LAN_BIND"] == "127.0.0.1"
+    assert values["SMEMO_PUBLIC_HOST"] == ""
+    assert values["SMEMO_PUBLIC_ORIGIN"] == ""
+    assert values["SMEMO_ALLOWED_HOSTS"] == "192.168.1.20,127.0.0.1"
+    assert values["SMEMO_COOKIE_SECURE"] == "auto"
+    assert values["SMEMO_HSTS_SECONDS"] == "0"
+    assert values["SMEMO_BREAK_GLASS"] == "false"
+
+
+def test_answers_reject_lan_with_and_without_tls() -> None:
+    setup = load_setup_module()
+
+    with pytest.raises(setup.SetupError):
+        setup.Answers(
+            port=8080,
+            lan=True,
+            host="smemo.lan",
+            ips=(),
+            tls_port=8443,
+            http_extra=False,
+            admin_password="",
+            allow_default_admin=False,
+            cert_mode="local",
+            acme_email="",
+            lan_http=True,
+        )
+
+
+def test_compose_start_command_lan_http_without_tls() -> None:
+    setup = load_setup_module()
+    answers = setup.Answers(
+        port=8080,
+        lan=False,
+        host="smemo.lan",
+        ips=("192.168.1.20",),
+        tls_port=8443,
+        http_extra=True,
+        admin_password="",
+        allow_default_admin=False,
+        cert_mode="local",
+        acme_email="",
+        lan_http=True,
+    )
+
+    assert (
+        setup.compose_start_command(answers)
+        == "docker compose -f docker-compose.yml up -d --build"
+    )
+
+
+def test_collect_answers_interactive_lan_without_tls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup = load_setup_module()
+    args = setup.build_parser().parse_args([])
+    monkeypatch.setattr(setup, "ask_port", lambda label, default: 8081)
+    monkeypatch.setattr(setup, "ask_password", lambda existing="": "")
+    monkeypatch.setattr(setup, "ask_choice", lambda label, options, default: options[1])
+    yes_answers = iter([False, False])  # kein TLS, kein admin/admin
+    monkeypatch.setattr(setup, "ask_yes", lambda label, default=True: next(yes_answers))
+    monkeypatch.setattr(setup, "ask_ip_list", lambda label, default: ["192.168.1.20"])
+
+    answers = setup.collect_answers({}, args, interactive=True)
+
+    assert answers.mode == "lan-http"
+    assert answers.lan is False
+    assert answers.lan_http is True
+    assert answers.http_extra is True
+    assert answers.port == 8081
+    assert answers.ips == ("192.168.1.20",)
+
+def test_collect_answers_interactive_lan_with_tls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup = load_setup_module()
+    args = setup.build_parser().parse_args([])
+
+    def ask_choice(label: str, options: list[str], default: str) -> str:
+        return options[1] if label == "Betriebsart" else options[0]
+
+    monkeypatch.setattr(
+        setup, "ask_port", lambda label, default: 8443 if "TLS" in label else 8080
+    )
+    monkeypatch.setattr(setup, "ask_password", lambda existing="": "")
+    monkeypatch.setattr(setup, "ask_choice", ask_choice)
+    yes_answers = iter([True, False, False])  # TLS, kein admin/admin, kein HTTP
+    monkeypatch.setattr(setup, "ask_yes", lambda label, default=True: next(yes_answers))
+    monkeypatch.setattr(setup, "ask_hostname", lambda label, default: "smemo.lan")
+    monkeypatch.setattr(setup, "ask_ip_list", lambda label, default: [])
+
+    answers = setup.collect_answers({}, args, interactive=True)
+
+    assert answers.mode == "lan"
+    assert answers.lan is True
+    assert answers.lan_http is False
+    assert answers.host == "smemo.lan"
+    assert answers.tls_port == 8443
+    assert answers.cert_mode == "local"
+    assert answers.http_extra is False
+
+
+def test_resolve_interactive_no_arguments_requires_console(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup = load_setup_module()
+    args = setup.build_parser().parse_args([])
+    args.arguments_given = False
+    monkeypatch.setattr(setup, "_stdin_is_tty", lambda: False)
+
+    with pytest.raises(setup.SetupError, match="Konsole"):
+        setup.resolve_interactive(args)
+    # main() meldet den Fehler ohne Traceback (Exit-Code 2).
+    assert setup.main([]) == 2
+    assert "Konsole" in capsys.readouterr().err
+
+    monkeypatch.setattr(setup, "_stdin_is_tty", lambda: True)
+    assert setup.resolve_interactive(args) is True
+
+    yes_args = setup.build_parser().parse_args(["--yes"])
+    yes_args.arguments_given = True
+    assert setup.resolve_interactive(yes_args) is False

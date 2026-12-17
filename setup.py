@@ -2,13 +2,22 @@
 """Smemo Setup-Assistent (CLI) fuer den Docker-Betrieb.
 
 Aufruf:
-    python setup.py                     # interaktiv durch alle Einstellungen
-    python setup.py --check             # Umgebung pruefen, nichts schreiben
-    python setup.py --dry-run           # geplante Werte anzeigen, nichts schreiben
+    python setup.py                      # fragt Betriebsart (lokal/LAN) und TLS
+    python setup.py --lan                # direkt: LAN mit TLS (Caddy)
+    python setup.py --lan --no-tls       # direkt: LAN ohne TLS (HTTP, nur Debug)
+    python setup.py --lan-http           # wie --lan --no-tls
+    python setup.py --check              # Umgebung pruefen, nichts schreiben
+    python setup.py --dry-run            # geplante Werte anzeigen, nichts schreiben
     python setup.py --yes --mode local --port 8080
     python setup.py --yes --mode lan --host smemo.lan --ip 192.168.1.20 --cert local
     python setup.py --mode lan --cert custom \
         --cert-file /etc/ssl/fullchain.pem --key-file /etc/ssl/privkey.pem
+
+Ohne Argumente fragt das Setup immer (eine Konsole vorausgesetzt). Direkt
+startbar sind mehrere Varianten: ``--mode local`` (nur Loopback),
+``--mode lan-http`` (LAN ohne TLS, nur Test/Debug) und ``--mode lan`` bzw.
+``--mode lan-tls`` (LAN mit TLS). ``--tls``/``--no-tls`` schalten die
+Verschluesselung im LAN direkt.
 
 Das Skript schreibt zwei Dateien:
 
@@ -34,6 +43,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -79,7 +89,18 @@ CONTAINER_UID = _int_env("SMEMO_RUN_UID", 10001)
 CONTAINER_GID = _int_env("SMEMO_RUN_GID", 10001)
 
 _TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-MODES = ("nur lokal (Loopback)", "LAN/Netz mit TLS")
+#: Betriebsarten im Dialog: zuerst LAN ja/nein, danach TLS ja/nein.
+LOCAL_LABEL = "nur lokal (Loopback)"
+LAN_LABEL = "LAN/Netz (fuer andere Geraete erreichbar)"
+MODE_LABELS = (LOCAL_LABEL, LAN_LABEL)
+
+#: Kurznamen der Betriebsarten (``--mode``). ``lan-tls``/``lan+tls`` sind
+#: gleichbedeutend mit ``lan`` (LAN mit TLS); ``lan-http`` gibt die API
+#: unverschluesselt im LAN frei (nur Test/Debug).
+LOCAL_MODE = "local"
+LAN_TLS_MODE = "lan"
+LAN_HTTP_MODE = "lan-http"
+CLI_MODES = (LOCAL_MODE, LAN_HTTP_MODE, LAN_TLS_MODE, "lan-tls", "lan+tls")
 CERT_MODES = ("lokale CA (klassisch)", "Let's Encrypt (ACME)", "eigenes Zertifikat")
 
 #: Werte, die Geheimnisse enthalten - nur in der Compose-``.env``, nie in
@@ -181,6 +202,26 @@ def _stdin_is_tty() -> bool:
         return False
 
 
+def resolve_interactive(args: argparse.Namespace) -> bool:
+    """Fragen stellen? Ohne Argumente immer - sonst nur, wenn eine Konsole da ist.
+
+    ``python setup.py`` ohne Argumente ist damit ein Dialog. Ohne Konsole
+    (z. B. ``docker run`` ohne ``-it``) bricht das Skript mit einem Hinweis ab,
+    statt still Vorgaben zu schreiben - unbeaufsichtigt ist ``--yes`` gedacht.
+    """
+    if getattr(args, "yes", False) or getattr(args, "dry_run", False):
+        return False
+    if _stdin_is_tty():
+        return True
+    if not getattr(args, "arguments_given", True):
+        raise SetupError(
+            "Interaktives Setup braucht eine Konsole: 'python setup.py' im Terminal "
+            "starten. Unbeaufsichtigt: python setup.py --yes "
+            "--mode local|lan-http|lan"
+        )
+    return False
+
+
 def ask(label: str, default: str = "") -> str:
     """Frage auf der Konsole; leer/Enter uebernimmt den Standardwert."""
     suffix = f" [{default}]" if default else ""
@@ -222,6 +263,23 @@ def ask_choice(label: str, options: list[str], default: str) -> str:
         if raw.isdigit() and 1 <= int(raw) <= len(options):
             return options[int(raw) - 1]
         warn("Bitte eine Zahl aus der Liste eingeben.")
+
+
+def ask_mode(current: str = LOCAL_MODE) -> str:
+    """Betriebsart in zwei Fragen bestimmen: LAN ja/nein, danach TLS ja/nein."""
+    network = ask_choice(
+        "Betriebsart",
+        [LOCAL_LABEL, LAN_LABEL],
+        LAN_LABEL if current != LOCAL_MODE else LOCAL_LABEL,
+    )
+    if network != LAN_LABEL:
+        return LOCAL_MODE
+    encrypted = ask_yes(
+        "Verschluesselung mit TLS (empfohlen - ohne TLS gehen Token und "
+        "Passwoerter im Klartext durchs Netz)",
+        current != LAN_HTTP_MODE,
+    )
+    return LAN_TLS_MODE if encrypted else LAN_HTTP_MODE
 
 
 def ask_password(existing: str = "") -> str:
@@ -1240,6 +1298,19 @@ class Answers:
     allow_default_admin: bool
     cert_mode: str
     acme_email: str
+    #: LAN ohne TLS (API unverschluesselt erreichbar) - nur Test/Debug.
+    lan_http: bool = False
+
+    def __post_init__(self) -> None:
+        if self.lan and self.lan_http:
+            raise SetupError("LAN mit TLS und LAN ohne TLS schliessen sich aus.")
+
+    @property
+    def mode(self) -> str:
+        """Betriebsart als Kurzname (``local``, ``lan-http`` oder ``lan``)."""
+        if self.lan:
+            return LAN_TLS_MODE
+        return LAN_HTTP_MODE if self.lan_http else LOCAL_MODE
 
 
 def lan_from_env(env: Mapping[str, str]) -> bool:
@@ -1249,6 +1320,51 @@ def lan_from_env(env: Mapping[str, str]) -> bool:
     return bind not in {"", "127.0.0.1", "localhost", "::1"} or origin.startswith(
         "https://"
     )
+
+
+def mode_from_env(env: Mapping[str, str]) -> str:
+    """Betriebsart aus der bestehenden ``.env`` ableiten."""
+    if lan_from_env(env):
+        return LAN_TLS_MODE
+    if (env.get("SMEMO_BIND_ADDRESS") or "").strip() == "0.0.0.0":
+        return LAN_HTTP_MODE
+    return LOCAL_MODE
+
+
+def mode_from_args(args: argparse.Namespace) -> str | None:
+    """Betriebsart aus ``--mode``/``--local``/``--lan``/``--lan-http`` lesen.
+
+    ``--tls``/``--no-tls`` schalten die Verschluesselung im LAN direkt:
+    ``--lan --no-tls`` ist LAN ohne TLS, ``--lan --tls`` LAN mit TLS.
+    """
+    mode = getattr(args, "mode", None)
+    if mode in {"lan-tls", "lan+tls"}:
+        mode = LAN_TLS_MODE
+    tls = getattr(args, "tls", None)
+    if tls is None:
+        return mode
+    if mode == LOCAL_MODE:
+        raise SetupError("--tls/--no-tls gelten nur im LAN-Betrieb.")
+    if tls and mode == LAN_HTTP_MODE:
+        raise SetupError("--tls passt nicht zu --lan-http/--mode lan-http.")
+    return LAN_TLS_MODE if tls else LAN_HTTP_MODE
+
+
+def local_ip_addresses() -> list[str]:
+    """Eigene IPv4-Adresse vorschlagen (best effort, ohne Netzverkehr).
+
+    Der UDP-``connect`` auf eine TEST-NET-Adresse waehlt nur die Route aus und
+    versendet keine Pakete - funktioniert also auch offline.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))
+            address = probe.getsockname()[0]
+    except OSError:  # pragma: no cover - z. B. ohne Netzwerk-Stack
+        return []
+    if not address or address.startswith("127."):
+        return []
+    return [address]
 
 
 def ips_from_env(env: Mapping[str, str], host: str) -> list[str]:
@@ -1276,8 +1392,8 @@ def build_env(env: Mapping[str, str], answers: Answers, token: str) -> dict[str,
         "true" if answers.allow_default_admin else "false"
     )
     values["SMEMO_PORT"] = str(answers.port)
-    # Gilt fuer den Host-Port der API. Im LAN bleibt die API auf Loopback;
-    # nur der ausdrueckliche Debug-Schalter gibt sie unverschluesselt frei.
+    # Gilt fuer den Host-Port der API. Nur der Debug-Schalter (oder LAN ohne
+    # TLS) gibt die API unverschluesselt im LAN frei.
     values["SMEMO_BIND_ADDRESS"] = "0.0.0.0" if answers.http_extra else "127.0.0.1"
     if answers.lan:
         values["SMEMO_LAN_BIND"] = "0.0.0.0"
@@ -1289,6 +1405,18 @@ def build_env(env: Mapping[str, str], answers: Answers, token: str) -> dict[str,
         values["SMEMO_COOKIE_SECURE"] = "always"
         values["SMEMO_HSTS_SECONDS"] = str(HSTS_ONE_YEAR)
         # LAN: Benutzertrennung gilt - der Token ist kein Admin-Break-Glass.
+        values["SMEMO_BREAK_GLASS"] = "false"
+    elif answers.lan_http:
+        # LAN ohne TLS: die API antwortet direkt (kein Caddy, kein Zertifikat).
+        # Die IPs landen in ALLOWED_HOSTS, sonst lehnt die TrustedHost-Pruefung
+        # Anfragen von anderen Geraeten mit "Invalid host header" ab.
+        values["SMEMO_LAN_BIND"] = "127.0.0.1"
+        values["SMEMO_PUBLIC_HOST"] = ""
+        values["SMEMO_PUBLIC_ORIGIN"] = ""
+        values["SMEMO_ALLOWED_HOSTS"] = ",".join(dict.fromkeys(answers.ips))
+        values["SMEMO_COOKIE_SECURE"] = "auto"
+        values["SMEMO_HSTS_SECONDS"] = "0"
+        # Auch unverschluesselt bleibt der Token kein Admin-Break-Glass.
         values["SMEMO_BREAK_GLASS"] = "false"
     else:
         values["SMEMO_LAN_BIND"] = "127.0.0.1"
@@ -1313,46 +1441,79 @@ def _collect_network(
     args: argparse.Namespace,
     *,
     interactive: bool,
-    lan: bool,
+    mode: str,
 ) -> tuple[str, list[str], int, str, str]:
     """Hostname, IPs, TLS-Port und Zertifikatsvariante bestimmen."""
+    lan = mode == LAN_TLS_MODE
+    lan_http = mode == LAN_HTTP_MODE
     host = normalize_hostname(env.get("SMEMO_PUBLIC_HOST") or "") or DEFAULT_HOST
-    if lan and args.host is not None:
-        host = validate_hostname(args.host)
-    elif lan and interactive:
-        host = ask_hostname("Hostname (z. B. smemo.lan)", host)
-    elif lan:
-        host = validate_hostname(host)
-    if lan:
+
+    if lan_http:
+        # Ohne TLS gibt es keinen Hostnamen und kein Zertifikat - nur die IPs,
+        # die als Host-Header erlaubt sein muessen (TrustedHostMiddleware).
         if args.ip:
             ips = parse_ip_list(",".join(args.ip))
         elif interactive:
             ips = ask_ip_list(
-                "Weitere IP-Adressen (kommagetrennt, leer = keine)",
-                ips_from_env(env, host),
+                "IP-Adressen dieses Rechners im LAN (kommagetrennt)",
+                ips_from_env(env, "") or local_ip_addresses(),
             )
         else:
-            ips = ips_from_env(env, host)
-        if args.tls_port is not None:
-            tls_port = parse_port(args.tls_port, label="TLS-Port")
-        elif interactive:
-            tls_port = ask_port(
-                "TLS-Port",
-                _port_or_default(env, "SMEMO_TLS_PORT", DEFAULT_TLS_PORT),
+            ips = ips_from_env(env, "")
+        if args.host is not None:
+            warn("--host gilt nur mit TLS - im LAN ohne TLS zaehlen die IP-Adressen.")
+        if (
+            args.tls_port is not None
+            or args.cert_mode
+            or args.acme_email
+            or args.cert_file
+            or args.key_file
+        ):
+            warn(
+                "--tls-port/--cert/--acme-email/--cert-file/--key-file gelten "
+                "nur mit TLS und werden ignoriert."
             )
-        else:
-            tls_port = _port_or_default(env, "SMEMO_TLS_PORT", DEFAULT_TLS_PORT)
-    else:
-        ips = []
         tls_port = _port_or_default(env, "SMEMO_TLS_PORT", DEFAULT_TLS_PORT)
+        return host, ips, tls_port, "local", ""
+
+    if not lan:
         if args.host or args.ip or args.tls_port:
             warn("--host/--ip/--tls-port gelten nur im LAN-Modus und werden ignoriert.")
         if args.cert_mode or args.acme_email or args.cert_file or args.key_file:
             warn("--cert/--acme-email/--cert-file/--key-file gelten nur im LAN-Modus.")
+        tls_port = _port_or_default(env, "SMEMO_TLS_PORT", DEFAULT_TLS_PORT)
+        return host, [], tls_port, "local", ""
+
+    if args.host is not None:
+        host = validate_hostname(args.host)
+    elif interactive:
+        host = ask_hostname("Hostname (z. B. smemo.lan)", host)
+    else:
+        host = validate_hostname(host)
+
+    if args.ip:
+        ips = parse_ip_list(",".join(args.ip))
+    elif interactive:
+        ips = ask_ip_list(
+            "Weitere IP-Adressen (kommagetrennt, leer = keine)",
+            ips_from_env(env, host) or local_ip_addresses(),
+        )
+    else:
+        ips = ips_from_env(env, host)
+
+    if args.tls_port is not None:
+        tls_port = parse_port(args.tls_port, label="TLS-Port")
+    elif interactive:
+        tls_port = ask_port(
+            "TLS-Port",
+            _port_or_default(env, "SMEMO_TLS_PORT", DEFAULT_TLS_PORT),
+        )
+    else:
+        tls_port = _port_or_default(env, "SMEMO_TLS_PORT", DEFAULT_TLS_PORT)
 
     cert_mode = args.cert_mode
     if cert_mode is None:
-        if interactive and lan:
+        if interactive:
             choice = ask_choice("Zertifikat", list(CERT_MODES), CERT_MODES[0])
             if choice.startswith("lokale"):
                 cert_mode = "local"
@@ -1364,7 +1525,7 @@ def _collect_network(
             cert_mode = "local"
 
     acme_email = (args.acme_email or "").strip()
-    if lan and cert_mode == "acme":
+    if cert_mode == "acme":
         if args.acme_email is None and interactive:
             acme_email = ask_email("E-Mail fuer Let's Encrypt", "")
         elif acme_email:
@@ -1389,14 +1550,16 @@ def collect_answers(
     else:
         port = _port_or_default(env, "SMEMO_PORT", DEFAULT_PORT)
 
-    existing_lan = lan_from_env(env)
-    if args.mode is not None:
-        lan = args.mode == "lan"
+    existing_mode = mode_from_env(env)
+    requested_mode = mode_from_args(args)
+    if requested_mode is not None:
+        mode = requested_mode
     elif interactive:
-        default_mode = MODES[1] if existing_lan else MODES[0]
-        lan = ask_choice("Betriebsart", list(MODES), default_mode).startswith("LAN")
+        mode = ask_mode(existing_mode)
     else:
-        lan = existing_lan
+        mode = existing_mode
+    lan = mode == LAN_TLS_MODE
+    lan_http = mode == LAN_HTTP_MODE
 
     existing_password = (env.get("SMEMO_ADMIN_INITIAL_PASSWORD") or "").strip()
     if args.admin_password is not None:
@@ -1415,7 +1578,15 @@ def collect_answers(
         )
 
     existing_http = (env.get("SMEMO_BIND_ADDRESS") or "").strip() == "0.0.0.0"
-    if args.http_extra is not None:
+    if lan_http:
+        # LAN ohne TLS ist immer unverschluesselt - keine Zusatzfrage.
+        if args.http_extra is False:
+            note(
+                "LAN ohne TLS ist immer unverschluesselt - "
+                "--no-http-extra wird ignoriert."
+            )
+        http_extra = True
+    elif args.http_extra is not None:
         http_extra = bool(args.http_extra)
     elif interactive:
         http_extra = ask_yes(
@@ -1425,7 +1596,7 @@ def collect_answers(
         http_extra = existing_http
 
     host, ips, tls_port, cert_mode, acme_email = _collect_network(
-        env, args, interactive=interactive, lan=lan
+        env, args, interactive=interactive, mode=mode
     )
 
     return Answers(
@@ -1439,6 +1610,7 @@ def collect_answers(
         allow_default_admin=allow_default,
         cert_mode=cert_mode,
         acme_email=acme_email,
+        lan_http=lan_http,
     )
 
 
@@ -1651,7 +1823,9 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Beispiele:\n"
-            "  python setup.py\n"
+            "  python setup.py                        # Dialog: lokal/LAN + TLS?\n"
+            "  python setup.py --lan                  # direkt: LAN mit TLS\n"
+            "  python setup.py --lan --no-tls         # direkt: LAN ohne TLS (Debug)\n"
             "  python setup.py --check\n"
             "  python setup.py --yes --mode local --port 8080\n"
             "  python setup.py --yes --mode lan --host smemo.lan "
@@ -1694,11 +1868,57 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Host-Port der Oberflaeche (Standard {DEFAULT_PORT})",
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--mode",
-        choices=("local", "lan"),
+        choices=CLI_MODES,
         default=None,
-        help="nur lokal (Loopback) oder LAN mit TLS",
+        help=(
+            "Betriebsart: local (nur Loopback), lan-http (LAN ohne TLS, Debug), "
+            "lan/lan-tls/lan+tls (LAN mit TLS)"
+        ),
+    )
+    mode_group.add_argument(
+        "--local",
+        dest="mode",
+        action="store_const",
+        const=LOCAL_MODE,
+        help="nur lokal (Loopback)",
+    )
+    mode_group.add_argument(
+        "--lan",
+        dest="mode",
+        action="store_const",
+        const=LAN_TLS_MODE,
+        help="LAN mit TLS (Caddy, Standard fuer LAN)",
+    )
+    mode_group.add_argument(
+        "--lan-tls",
+        dest="mode",
+        action="store_const",
+        const=LAN_TLS_MODE,
+        help="LAN mit TLS (wie --lan)",
+    )
+    mode_group.add_argument(
+        "--lan-http",
+        dest="mode",
+        action="store_const",
+        const=LAN_HTTP_MODE,
+        help="LAN ohne TLS (HTTP, nur Debug)",
+    )
+    parser.add_argument(
+        "--tls",
+        dest="tls",
+        action="store_true",
+        default=None,
+        help="LAN mit TLS (mit --lan/--mode lan)",
+    )
+    parser.add_argument(
+        "--no-tls",
+        dest="tls",
+        action="store_false",
+        default=None,
+        help="LAN ohne TLS (mit --lan)",
     )
     parser.add_argument(
         "--host", default=None, help=f"Hostname im LAN (Standard {DEFAULT_HOST})"
@@ -1762,7 +1982,12 @@ def mask_secrets(values: Mapping[str, str]) -> dict[str, str]:
 
 
 def compose_start_command(answers: Answers) -> str:
-    """Passender ``docker compose``-Aufruf fuer die gewaehlte Betriebsart."""
+    """Passender ``docker compose``-Aufruf fuer die gewaehlte Betriebsart.
+
+    Nur LAN **mit** TLS braucht den TLS-Override und das Profil ``lan``
+    (Caddy). LAN ohne TLS laeuft mit der normalen Compose-Datei und gibt die
+    API direkt auf dem Host-Port frei.
+    """
     command = f"docker compose -f {COMPOSE_FILE}"
     if answers.lan:
         command += " -f docker-compose.tls.yml"
@@ -1777,19 +2002,35 @@ def print_summary(
 ) -> int:
     title = "Fertig" if not problems else "Fertig - mit offenen Punkten"
     heading(title)
+    print(f"  Betriebsart: {answers.mode}")
     if answers.lan:
         print(f"  Adresse: https://{answers.host}:{answers.tls_port}")
         for ip in answers.ips:
             literal = f"[{ip}]" if ":" in ip else ip
             print(f"  per IP:  https://{literal}:{answers.tls_port}")
+    elif answers.lan_http:
+        for ip in answers.ips or ("<IP>",):
+            literal = f"[{ip}]" if ":" in ip else ip
+            print(f"  Adresse: http://{literal}:{answers.port}  (ohne TLS)")
+        if not answers.ips:
+            warn(
+                "Keine IP in SMEMO_ALLOWED_HOSTS - die API lehnt fremde "
+                "Host-Header mit 400 ab (IP nachtragen oder Setup erneut starten)."
+            )
     else:
         print(f"  Adresse: http://127.0.0.1:{answers.port}")
     print(f"  Start:   {compose_start_command(answers)}")
     print("  Steuern: python control.py start|stop|status|logs")
     if created_token:
         print(f"  Token:   {token}")
-    if answers.http_extra:
+    if answers.http_extra and not answers.lan_http:
         print(f"  HTTP (Debug): http://<ip>:{answers.port}")
+    if answers.lan_http:
+        print(
+            "  Hinweis: Token und Passwoerter gehen im Klartext ueber das Netz - "
+            "nur fuer Tests/Debug (docs/TLS.md)."
+        )
+        print(f"  Firewall: TCP-Port {answers.port} fuer das LAN freigeben.")
     if answers.lan and answers.cert_mode == "local":
         print("  Hinweis: CA auf den Geraeten installieren (docs/TLS.md §6).")
     if answers.lan and answers.cert_mode == "acme":
@@ -1815,9 +2056,12 @@ def run_setup(args: argparse.Namespace) -> int:
     if not (ROOT / COMPOSE_FILE).is_file():
         warn(f"{COMPOSE_FILE} fehlt in {ROOT} - falscher Projektordner (--root)?")
 
-    interactive = not args.yes and not args.dry_run and _stdin_is_tty()
+    interactive = resolve_interactive(args)
     if not args.yes and not args.dry_run and not interactive:
-        note("Keine Konsole erkannt - Vorgaben, .env und Parameter werden uebernommen.")
+        note(
+            "Keine Konsole erkannt - Vorgaben, .env und Parameter werden "
+            "uebernommen (Dialog: Setup im Terminal starten)."
+        )
     if not args.dry_run:
         preflight_targets([env_path, config_env_path])
 
@@ -1866,7 +2110,10 @@ def run_setup(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     _line_buffered_console()
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(raw_argv)
+    # Ohne jede Angabe ist das Setup ein Dialog (resolve_interactive).
+    args.arguments_given = bool(raw_argv)
     try:
         return run_setup(args)
     except SetupAborted as exc:

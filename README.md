@@ -75,9 +75,23 @@ docker compose version
 
 ## Schnellstart: Setup-Assistent (CLI)
 
-`python setup.py` führt durch alle Einstellungen (Token, Admin-Passwort,
-lokal/LAN, TLS **oder** zusätzlich HTTP, Zertifikat lokal/Let's Encrypt/eigenes)
-und schreibt zwei Dateien:
+`python setup.py` **ohne Argumente** startet den Dialog und fragt zuerst die
+Betriebsart (nur lokal oder LAN/Netz) und danach, ob TLS verwendet wird. Danach
+folgen Token, Admin-Passwort, Zertifikat (lokal/Let's Encrypt/eigenes) und die
+weiteren Einstellungen. Ohne Konsole bricht das Setup mit einem Hinweis ab –
+unbeaufsichtigt ist `--yes` gedacht.
+
+Direkt startbar sind mehrere Varianten (ohne Rückfragen, Werte aus `.env`):
+
+| Aufruf | Betriebsart |
+|---|---|
+| `python setup.py --mode local` | nur Loopback (`127.0.0.1`) |
+| `python setup.py --mode lan-http` / `--lan --no-tls` | LAN **ohne** TLS (HTTP, nur Test/Debug) |
+| `python setup.py --mode lan` / `--lan` / `--mode lan-tls` | LAN **mit** TLS (Caddy, Standard) |
+
+`--tls`/`--no-tls` schalten die Verschlüsselung im LAN direkt; `--mode` kennt
+zusätzlich die Schreibweisen `lan-tls` und `lan+tls`. Das Setup schreibt zwei
+Dateien:
 
 * `.env` – Compose-Werte inkl. Zugangsdaten (nur für den Eigentümer lesbar)
 * `config/.env` – App-Einstellungen ohne Secrets (im Container lesbar)
@@ -94,7 +108,9 @@ Ohne Konsole bleiben vorhandene Zertifikate erhalten; `--force-certs` erzwingt
 ein Neuausstellen.
 
 ```bash
-python setup.py                 # interaktiv
+python setup.py                 # Dialog: lokal/LAN, dann TLS ja/nein
+python setup.py --lan           # direkt: LAN mit TLS
+python setup.py --lan --no-tls  # direkt: LAN ohne TLS (nur Debug)
 python setup.py --check         # Umgebung/Rechte prüfen (schreibt nichts)
 python setup.py --dry-run       # geplante Werte anzeigen (Secrets maskiert)
 python setup.py --yes --mode local --port 8080
@@ -103,7 +119,7 @@ python setup.py --mode lan --cert custom \
   --cert-file /etc/ssl/fullchain.pem --key-file /etc/ssl/privkey.pem
 # LAN/TLS starten:
 docker compose -f docker-compose.yml -f docker-compose.tls.yml --profile lan up -d --build
-# nur lokal:
+# LAN ohne TLS (nur Debug) bzw. nur lokal:
 docker compose up -d --build
 ```
 

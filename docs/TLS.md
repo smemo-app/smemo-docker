@@ -300,5 +300,7 @@ Dann ohne Override: `docker compose --profile lan up -d --wait`.
   Änderungen greifen mit `docker compose restart api` (kein Neu-Build nötig).
 - **Nur zum Debuggen – HTTP im LAN:** `SMEMO_BIND_ADDRESS=0.0.0.0` gibt die API
   unverschlüsselt auf `:8080` frei (**nicht für Produktion**). `SMEMO_LAN_BIND`
-  betrifft nur Caddy (HTTPS `:8443`).
+  betrifft nur Caddy (HTTPS `:8443`). Das Setup kennt dafür die Variante
+  `python setup.py --lan --no-tls` (bzw. `--mode lan-http`); es trägt die
+  angegebenen IPs als `SMEMO_ALLOWED_HOSTS` ein.
 
