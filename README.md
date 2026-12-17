@@ -143,9 +143,19 @@ meldet**:
 ```bash
 python setup.py --gpu      # GPU nutzen (int8 -> float16)
 python setup.py --cpu      # CPU (int8, Standard)
-python control.py start --gpu      # Start mit GPU
-python control.py start --cpu      # Start mit CPU
+python control.py start --gpu      # Start mit GPU (nur dieser Lauf)
+python control.py start --cpu      # Start mit CPU (nur dieser Lauf)
+python control.py hardware --gpu   # dauerhaft auf GPU umstellen (.env)
+python control.py hardware --cpu   # dauerhaft auf CPU umstellen (.env)
+python control.py hardware         # erkannte + gespeicherte Hardware anzeigen
 ```
+
+`--gpu`/`--cpu` an `start`/`update` gelten nur für den jeweiligen Lauf.
+**Dauerhaft** umstellen: `control.py hardware --gpu|--cpu` oder im Menü
+**„Hardware umstellen (CPU/GPU)“**. Dabei werden `SMEMO_GPU`,
+`SMEMO_WHISPER_DEVICE` und `SMEMO_WHISPER_COMPUTE_TYPE` in der `.env`
+aktualisiert (Kommentare bleiben, vorher entsteht `.env.bak`); ein anschließendes
+`control.py update --yes` baut das passende Image.
 
 * GPU: `setup.py`/`control.py` binden automatisch `docker-compose.gpu.yml` ein
   (GPU-Reservation für `api` + `ollama`); das api-Image wird mit
@@ -155,7 +165,8 @@ python control.py start --cpu      # Start mit CPU
   unterstützt.
 * Die Wahl steht in `.env`/`config/config.json` (`SMEMO_GPU`,
   `SMEMO_WHISPER_DEVICE`, `SMEMO_WHISPER_COMPUTE_TYPE`) und bleibt beim
-  Autostart erhalten (`control.py service install` übernimmt sie).
+  Autostart erhalten (`control.py service install` übernimmt sie und schreibt
+  sie zusätzlich in die `.env`).
 * Ist CUDA zur Laufzeit doch nicht nutzbar, fällt die Engine automatisch auf
   CPU/int8 zurück (Warnung im Log/Logs-Tab). Die Weboberfläche zeigt unter
   **Einstellungen** „Transkription läuft auf: …“ inklusive CUDA-Verfügbarkeit.
@@ -314,7 +325,8 @@ Volumes – das Projekt-Verzeichnis dient nur dem Build.
 ### Start/Stop/Update mit `control.py`
 
 Ohne Unterbefehl startet das Skript ein **Menü** (Konsole): Starten, Stoppen,
-Neustart, Status, Logs, Update, Autostart. Direkt geht alles auch per Parameter:
+Neustart, Status, Logs, Update, Autostart, Hardware. Direkt geht alles auch per
+Parameter:
 
 ```bash
 python control.py                       # interaktives Menü
@@ -323,6 +335,7 @@ python control.py start --lan           # LAN + TLS (Caddy, TLS-Override)
 python control.py start --lan-http      # LAN ohne TLS (nur Debug)
 python control.py start --local         # nur Loopback
 python control.py start --lan --build   # vorher Image bauen
+python control.py hardware --gpu        # CPU/GPU dauerhaft in .env umstellen
 python control.py stop | restart | status | diagnose | logs -f | down
 ```
 

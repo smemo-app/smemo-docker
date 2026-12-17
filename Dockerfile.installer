@@ -37,6 +37,8 @@ WORKDIR /opt/smemo
 COPY smemo_setup ./smemo_setup
 COPY docker-compose.yml ./docker-compose.yml
 COPY control.py ./control.py
+# ``control.py hardware`` nutzt den Env-Writer aus setup.py (Merge/Backup).
+COPY setup.py ./setup.py
 
 COPY install/entrypoint.sh /usr/local/bin/smemo-install
 RUN chmod 0755 /usr/local/bin/smemo-install

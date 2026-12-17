@@ -6,8 +6,10 @@ Beispiele::
     python control.py                     # interaktives Menue (Konsole)
     python control.py start               # startet mit der Betriebsart aus .env
     python control.py start --lan         # startet mit LAN + TLS (Caddy)
-    python control.py start --gpu         # NVIDIA-GPU (nur wenn erkannt)
-    python control.py start --cpu         # CPU (int8)
+    python control.py start --gpu         # NVIDIA-GPU (nur wenn erkannt, einmalig)
+    python control.py start --cpu         # CPU (int8, einmalig)
+    python control.py hardware --gpu      # dauerhaft auf GPU umstellen (.env)
+    python control.py hardware            # erkannte/gespeicherte Hardware anzeigen
     python control.py start --lan-http    # LAN ohne TLS (nur Debug)
     python control.py update --yes        # git pull (aktueller Branch) + Rebuild
     python control.py service install     # Autostart beim Hochfahren/Anmelden
@@ -18,6 +20,8 @@ Verzeichnis oder ``/install/smemo`` gefunden. Die Betriebsart kommt aus
 ``.env`` – oder direkt über ``--mode``/``--lan``/``--lan-http``/``--local``.
 Die Hardware (CPU/GPU) kommt aus ``SMEMO_GPU``/``SMEMO_WHISPER_DEVICE`` oder
 ``--gpu``/``--cpu``; GPU wird nur angeboten, wenn ``nvidia-smi`` sie meldet.
+Dauerhaft umstellen: ``python control.py hardware --gpu|--cpu`` (oder der
+Menüpunkt) schreibt die Werte in die ``.env``.
 """
 
 from __future__ import annotations
@@ -31,9 +35,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import xml.sax.saxutils as saxutils
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from xml.sax import saxutils
 
 COMPOSE_NAME = "docker-compose.yml"
 TLS_COMPOSE_NAME = "docker-compose.tls.yml"
@@ -62,6 +66,20 @@ HARDWARE_CHOICES = (
     ("1", HARDWARE_CPU, "CPU (int8)"),
     ("2", HARDWARE_GPU, "GPU (NVIDIA/CUDA, float16)"),
 )
+
+#: Werte, die ``hardware --gpu|--cpu`` dauerhaft in die ``.env`` schreibt.
+HARDWARE_ENV_VALUES: dict[str, dict[str, str]] = {
+    HARDWARE_CPU: {
+        "SMEMO_GPU": "0",
+        "SMEMO_WHISPER_DEVICE": "cpu",
+        "SMEMO_WHISPER_COMPUTE_TYPE": "int8",
+    },
+    HARDWARE_GPU: {
+        "SMEMO_GPU": "1",
+        "SMEMO_WHISPER_DEVICE": "cuda",
+        "SMEMO_WHISPER_COMPUTE_TYPE": "float16",
+    },
+}
 
 #: Autostart-Dienst
 SERVICE_NAME = "smemo"
@@ -223,6 +241,11 @@ def hardware_from_env(env: Mapping[str, str]) -> str:
     return HARDWARE_CPU
 
 
+def hardware_label(hardware: str) -> str:
+    """Anzeigename der Hardware (CPU/GPU)."""
+    return "GPU (CUDA, float16)" if hardware == HARDWARE_GPU else "CPU (int8)"
+
+
 def ask_hardware(default: str) -> str:
     """Hardware interaktiv abfragen (nur aufrufen, wenn GPU verfügbar ist)."""
     if not sys.stdin.isatty():
@@ -263,9 +286,117 @@ def resolve_hardware(
     if explicit:
         return explicit
     default = hardware_from_env(env)
+    if default == HARDWARE_GPU and not available:
+        print(
+            "[!] .env verlangt GPU, aber keine NVIDIA-GPU erkannt – nutze CPU.",
+            file=sys.stderr,
+        )
+        default = HARDWARE_CPU
     if ask and interactive and available and not dry_run:
         return ask_hardware(default)
     return default
+
+
+def _setup_env_writer():
+    """``setup.py`` laden und dessen Modul (``write_env_file``) zurückgeben.
+
+    Damit nutzt ``control.py`` dieselbe Logik wie das Setup: bestehende
+    Kommentare/Reihenfolge bleiben erhalten, vorher entsteht ``.env.bak``,
+    und die Rechte werden auf 0600 gesetzt.
+    """
+    import importlib.util
+
+    module_name = "smemo_setup_env"
+    cached = sys.modules.get(module_name)
+    if cached is not None and hasattr(cached, "write_env_file"):
+        return cached
+
+    setup_path = Path(__file__).resolve().with_name("setup.py")
+    spec = importlib.util.spec_from_file_location(module_name, setup_path)
+    if spec is None or spec.loader is None:
+        raise ControlError(f"setup.py nicht gefunden: {setup_path}")
+    module = importlib.util.module_from_spec(spec)
+    # ``dataclass`` in setup.py erwartet das Modul in ``sys.modules``.
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+def persist_hardware(root: Path, hardware: str, *, dry_run: bool = False) -> Path:
+    """Hardware dauerhaft in der ``.env`` speichern (Kommentare bleiben)."""
+    target = root / ".env"
+    values = HARDWARE_ENV_VALUES.get(hardware)
+    if values is None:
+        raise ControlError(f"Unbekannte Hardware: {hardware}")
+    if dry_run:
+        print(
+            f"+ {target}: "
+            + ", ".join(f"{key}={value}" for key, value in values.items())
+        )
+        return target
+    module = _setup_env_writer()
+    module.write_env_file(
+        values, target, header=getattr(module, "_COMPOSE_HEADER", None)
+    )
+    return target
+
+
+def run_hardware(
+    root: Path,
+    env: Mapping[str, str],
+    *,
+    explicit: str | None = None,
+    ask: bool = False,
+    dry_run: bool = False,
+) -> int:
+    """Hardware anzeigen oder dauerhaft umstellen (``hardware``/Menüpunkt)."""
+    available = gpu_available()
+    current = hardware_from_env(env)
+    print(f"Erkannte Hardware: {'NVIDIA-GPU' if available else 'keine NVIDIA-GPU'}")
+    print(f".env:              {hardware_label(current)}")
+    if current == HARDWARE_GPU and not available:
+        print(
+            "[!] .env verlangt GPU, aber keine NVIDIA-GPU erkannt – "
+            "start/update nutzen CPU.",
+            file=sys.stderr,
+        )
+
+    if explicit:
+        target = explicit
+    elif ask and sys.stdin.isatty():
+        if not available:
+            print("[ii] Keine NVIDIA-GPU erkannt – nur CPU möglich.")
+            target = HARDWARE_CPU
+        else:
+            target = ask_hardware(current)
+    else:
+        print(
+            "Umstellen: python control.py hardware --gpu|--cpu "
+            "(oder Menüpunkt 10)."
+        )
+        return 0
+
+    if target == HARDWARE_GPU and not available:
+        print(
+            "[!] --gpu angefordert, aber keine NVIDIA-GPU erkannt – nutze CPU.",
+            file=sys.stderr,
+        )
+        target = HARDWARE_CPU
+
+    target_path = persist_hardware(root, target, dry_run=dry_run)
+    if dry_run:
+        print("[i] Probelauf: Hardware würde dauerhaft gespeichert.")
+        return 0
+    print(f"[ok] Hardware dauerhaft auf {hardware_label(target)} gesetzt: {target_path}")
+    print(
+        "Übernehmen: python control.py update --yes "
+        "(baut das passende Image) oder python control.py restart."
+    )
+    return 0
 
 
 def ask_mode(default: str) -> str:
@@ -1162,6 +1293,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python control.py start --lan-http      # LAN ohne TLS (Debug)\n"
             "  python control.py update --yes          # aktueller Branch + Rebuild\n"
             "  python control.py service install       # Autostart einrichten\n"
+            "  python control.py hardware --gpu       # dauerhaft auf GPU umstellen\n"
             "  python control.py stop | restart | status | logs -f | down\n"
         ),
     )
@@ -1224,6 +1356,15 @@ def build_parser() -> argparse.ArgumentParser:
     service_actions.add_parser("install", help="Autostart einrichten", parents=[common])
     service_actions.add_parser("remove", help="Autostart entfernen", parents=[common])
     service_actions.add_parser("status", help="Autostart-Status anzeigen", parents=[common])
+
+    hardware_cmd = commands.add_parser(
+        "hardware",
+        help="Hardware (CPU/GPU) anzeigen oder dauerhaft in .env umstellen",
+        parents=[common],
+    )
+    hardware_cmd.add_argument(
+        "--ask", action="store_true", help="Wahl interaktiv abfragen (Menü)"
+    )
     return parser
 
 
@@ -1252,6 +1393,16 @@ def run(args: argparse.Namespace) -> int:
     root = resolve_root(getattr(args, "root", None))
     env = read_env(root / ".env")
     dry = bool(getattr(args, "dry_run", False))
+
+    if args.command == "hardware":
+        return run_hardware(
+            root,
+            env,
+            explicit=getattr(args, "hardware", None),
+            ask=bool(getattr(args, "ask", False)),
+            dry_run=dry,
+        )
+
     explicit_mode = (
         getattr(args, "mode", None) is not None or getattr(args, "tls", None) is not None
     )
@@ -1282,6 +1433,12 @@ def run(args: argparse.Namespace) -> int:
     )
     gpu = hardware == HARDWARE_GPU
 
+    if getattr(args, "hardware", None) and args.command in {"start", "update"} and not dry:
+        print(
+            "[i] Hardware gilt nur für diesen Lauf – dauerhaft: "
+            "python control.py hardware --gpu|--cpu."
+        )
+
     files = compose_files(root, getattr(args, "file", None), mode=mode, gpu=gpu)
     docker = find_docker(getattr(args, "docker", None))
     base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
@@ -1293,6 +1450,9 @@ def run(args: argparse.Namespace) -> int:
         if action == "install":
             if not explicit_mode and sys.stdin.isatty() and not dry:
                 mode = ask_mode(mode)
+            # Autostart und .env dürfen nicht auseinanderlaufen.
+            if not dry:
+                persist_hardware(root, hardware)
             ok, message = install_service(
                 root,
                 mode=mode,
@@ -1471,6 +1631,7 @@ def interactive_menu(raw: Sequence[str]) -> int:
         "7": ("Autostart installieren", ["service", "install"]),
         "8": ("Autostart entfernen", ["service", "remove"]),
         "9": ("Autostart-Status", ["service", "status"]),
+        "10": ("Hardware umstellen (CPU/GPU)", ["hardware", "--ask"]),
         "0": ("Beenden", []),
     }
     while True:

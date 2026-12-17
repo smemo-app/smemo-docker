@@ -383,3 +383,130 @@ def test_service_command_and_unit_include_gpu(root: Path) -> None:
     unit = control.systemd_unit(root, docker="/usr/bin/docker", mode="lan", gpu=True)
     assert "docker-compose.gpu.yml" in unit
     assert "--profile" in unit
+
+
+def test_hardware_command_persists_gpu(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``hardware --gpu`` schreibt dauerhaft in die .env (Kommentare bleiben)."""
+    env_file = root / ".env"
+    env_file.write_text(
+        "# eigener Kommentar\nSMEMO_PORT=8099\nSMEMO_API_TOKEN=test-token\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+
+    assert _run(root, "hardware", "--gpu") == 0
+
+    content = env_file.read_text(encoding="utf-8")
+    assert "SMEMO_GPU=1" in content
+    assert "SMEMO_WHISPER_DEVICE=cuda" in content
+    assert "SMEMO_WHISPER_COMPUTE_TYPE=float16" in content
+    assert "# eigener Kommentar" in content
+    assert "SMEMO_PORT=8099" in content
+    assert (root / ".env.bak").is_file()
+
+
+def test_hardware_command_persists_cpu(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+
+    assert _run(root, "hardware", "--cpu") == 0
+
+    content = (root / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_GPU=0" in content
+    assert "SMEMO_WHISPER_DEVICE=cpu" in content
+    assert "SMEMO_WHISPER_COMPUTE_TYPE=int8" in content
+
+
+def test_hardware_command_without_gpu_falls_back(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: False)
+
+    assert _run(root, "hardware", "--gpu") == 0
+
+    content = (root / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_GPU=0" in content
+    assert "SMEMO_WHISPER_DEVICE=cpu" in content
+    assert "--gpu angefordert" in capsys.readouterr().err
+
+
+def test_hardware_command_shows_status_without_writing(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env_file = root / ".env"
+    before = env_file.read_text(encoding="utf-8")
+
+    assert _run(root, "hardware") == 0
+
+    assert env_file.read_text(encoding="utf-8") == before
+    output = capsys.readouterr().out
+    assert "Erkannte Hardware" in output
+    assert "Umstellen" in output
+
+
+def test_hardware_dry_run_does_not_write(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    before = (root / ".env").read_text(encoding="utf-8")
+
+    assert _run(root, "--dry-run", "hardware", "--gpu") == 0
+
+    assert (root / ".env").read_text(encoding="utf-8") == before
+    assert "SMEMO_WHISPER_DEVICE=cuda" in capsys.readouterr().out
+
+
+def test_menu_hardware_persists_choice(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    answers = iter(["10", "2", "0"])  # Menüpunkt 10, GPU, beenden
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    assert control.main(["--root", str(root)]) == 0
+
+    content = (root / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_WHISPER_DEVICE=cuda" in content
+    assert "SMEMO_GPU=1" in content
+
+
+def test_resolve_hardware_falls_back_when_env_gpu_unavailable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: False)
+    args = SimpleNamespace(hardware=None)
+
+    hardware = control.resolve_hardware(
+        args, {"SMEMO_GPU": "1"}, interactive=False, dry_run=False, ask=False
+    )
+
+    assert hardware == "cpu"
+    assert ".env verlangt GPU" in capsys.readouterr().err
+
+
+def test_start_gpu_is_one_off(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+
+    assert _run(root, "start", "--gpu") == 0
+
+    assert "SMEMO_WHISPER_DEVICE" not in (root / ".env").read_text(encoding="utf-8")
+
+
+def test_service_install_persists_hardware(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(control, "install_service", lambda *a, **k: (True, "ok"))
+
+    code = control.main(["--root", str(root), "service", "install", "--gpu"])
+
+    assert code == 0
+    content = (root / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_WHISPER_DEVICE=cuda" in content
+
