@@ -11,15 +11,19 @@ import control
 
 
 class FakeRunner:
-    def __init__(self, code: int = 0) -> None:
+    def __init__(self, code: int = 0, stdout: str = "", stderr: str = "") -> None:
         self.code = code
+        self.stdout = stdout
+        self.stderr = stderr
         self.calls: list[tuple[list[str], str]] = []
         self.envs: list[dict[str, str] | None] = []
 
     def __call__(self, command, *, cwd=None, check=False, env=None, **kwargs):
         self.calls.append((list(command), str(cwd)))
         self.envs.append(dict(env) if env is not None else None)
-        return SimpleNamespace(returncode=self.code)
+        return SimpleNamespace(
+            returncode=self.code, stdout=self.stdout, stderr=self.stderr
+        )
 
 
 class FakeStdin:
@@ -46,6 +50,12 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> FakeRunner:
     monkeypatch.setattr(control.subprocess, "run", fake)
     monkeypatch.setattr(control.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(control, "gpu_available", lambda: False)
+    monkeypatch.setattr(control, "amd_gpu_available", lambda: (False, ""))
+    # Docker-Runtime für GPU-Tests standardmäßig verfügbar. Einzelne Tests
+    # überschreiben das, um die NVIDIA-Toolkit-Meldung zu prüfen.
+    monkeypatch.setattr(
+        control, "_docker_runtimes", lambda docker: (True, {"runc", "nvidia"}, "")
+    )
     monkeypatch.setattr(control, "_health", lambda env: (True, "http://127.0.0.1:8099"))
     return fake
 
@@ -386,7 +396,7 @@ def test_service_command_and_unit_include_gpu(root: Path) -> None:
 
 
 def test_hardware_command_persists_gpu(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``hardware --gpu`` schreibt dauerhaft in die .env (Kommentare bleiben)."""
     env_file = root / ".env"
@@ -408,7 +418,7 @@ def test_hardware_command_persists_gpu(
 
 
 def test_hardware_command_persists_cpu(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(control, "gpu_available", lambda: True)
 
@@ -421,7 +431,10 @@ def test_hardware_command_persists_cpu(
 
 
 def test_hardware_command_without_gpu_falls_back(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(control, "gpu_available", lambda: False)
 
@@ -434,7 +447,7 @@ def test_hardware_command_without_gpu_falls_back(
 
 
 def test_hardware_command_shows_status_without_writing(
-    root: Path, capsys: pytest.CaptureFixture[str]
+    root: Path, runner: FakeRunner, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env_file = root / ".env"
     before = env_file.read_text(encoding="utf-8")
@@ -443,12 +456,15 @@ def test_hardware_command_shows_status_without_writing(
 
     assert env_file.read_text(encoding="utf-8") == before
     output = capsys.readouterr().out
-    assert "Erkannte Hardware" in output
+    assert "GPU-Prüfung" in output
     assert "Umstellen" in output
 
 
 def test_hardware_dry_run_does_not_write(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(control, "gpu_available", lambda: True)
     before = (root / ".env").read_text(encoding="utf-8")
@@ -460,7 +476,7 @@ def test_hardware_dry_run_does_not_write(
 
 
 def test_menu_hardware_persists_choice(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
     monkeypatch.setattr(control, "gpu_available", lambda: True)
@@ -499,7 +515,7 @@ def test_start_gpu_is_one_off(
 
 
 def test_service_install_persists_hardware(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(control, "gpu_available", lambda: True)
     monkeypatch.setattr(control, "install_service", lambda *a, **k: (True, "ok"))
@@ -509,4 +525,180 @@ def test_service_install_persists_hardware(
     assert code == 0
     content = (root / ".env").read_text(encoding="utf-8")
     assert "SMEMO_WHISPER_DEVICE=cuda" in content
+
+
+
+def test_docker_runtimes_reads_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Result:
+        returncode = 0
+        stdout = '{"runc": {}, "nvidia": {}}'
+        stderr = ""
+
+    monkeypatch.setattr(control.subprocess, "run", lambda *a, **k: Result())
+
+    reachable, runtimes, detail = control._docker_runtimes("/usr/bin/docker")
+
+    assert reachable is True
+    assert "nvidia" in runtimes
+    assert detail == ""
+
+
+def test_gpu_report_reports_missing_toolkit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(control, "amd_gpu_available", lambda: (False, ""))
+    monkeypatch.setattr(
+        control, "_docker_runtimes", lambda docker: (True, {"runc"}, "")
+    )
+
+    report = control.gpu_support_report("/usr/bin/docker")
+
+    assert report["usable"] is False
+    assert any("Container Toolkit" in item for item in report["missing"])
+    assert any("nvidia-container-toolkit" in hint for hint in report["hints"])
+
+
+def test_docker_smoke_test_reports_driver_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Result:
+        returncode = 1
+        stdout = ""
+        stderr = 'could not select device driver "nvidia" with capabilities: [[gpu]]'
+
+    monkeypatch.setattr(control.subprocess, "run", lambda *a, **k: Result())
+
+    ok, detail = control._docker_gpu_smoke_test("/usr/bin/docker")
+
+    assert ok is False
+    assert "device driver" in detail
+
+
+def test_gpu_report_amd_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: False)
+    monkeypatch.setattr(
+        control, "amd_gpu_available", lambda: (True, "rocm-smi gefunden")
+    )
+
+    report = control.gpu_support_report(None)
+
+    assert report["vendor"] == "amd"
+    assert report["usable"] is False
+    assert any("AMD-GPU" in item for item in report["missing"])
+
+
+def test_gpu_setup_ready_requires_docker_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(control.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        control, "_docker_runtimes", lambda docker: (True, {"runc"}, "")
+    )
+
+    ready, reason = control.gpu_setup_ready()
+
+    assert ready is False
+    assert "nvidia" in reason.lower()
+
+
+def test_start_gpu_falls_back_without_toolkit(
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (root / "docker-compose.gpu.yml").write_text("services: {}\n", encoding="utf-8")
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(
+        control, "_docker_runtimes", lambda docker: (True, {"runc"}, "")
+    )
+
+    assert _run(root, "start", "--gpu") == 0
+
+    command, _ = runner.calls[0]
+    assert "docker-compose.gpu.yml" not in " ".join(command)
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_WHISPER_DEVICE"] == "cpu"
+    error = capsys.readouterr().err
+    assert "Container Toolkit" in error
+    assert "Fallback auf CPU" in error
+
+
+def test_start_gpu_falls_back_for_amd(
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        control, "amd_gpu_available", lambda: (True, "rocm-smi gefunden")
+    )
+
+    assert _run(root, "start", "--gpu") == 0
+
+    assert runner.envs[0] is not None
+    assert runner.envs[0]["SMEMO_WHISPER_DEVICE"] == "cpu"
+    error = capsys.readouterr().err
+    assert "AMD-GPU" in error
+    assert "Fallback auf CPU" in error
+
+
+def test_hardware_gpu_persists_wish_without_toolkit(
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(
+        control, "_docker_runtimes", lambda docker: (True, {"runc"}, "")
+    )
+
+    assert _run(root, "hardware", "--gpu") == 0
+
+    content = (root / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_WHISPER_DEVICE=cuda" in content
+    captured = capsys.readouterr()
+    assert "Container Toolkit" in captured.out
+    assert "GPU-Wunsch gespeichert" in captured.err
+
+
+def test_menu_hardware_without_toolkit_persists_cpu(
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(
+        control, "_docker_runtimes", lambda docker: (True, {"runc"}, "")
+    )
+    answers = iter(["10", "0"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    assert control.main(["--root", str(root)]) == 0
+
+    content = (root / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_GPU=0" in content
+    assert "SMEMO_WHISPER_DEVICE=cpu" in content
+    assert "nur CPU möglich" in capsys.readouterr().out
+
+
+def test_diagnose_includes_gpu_report(
+    root: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(
+        control, "_docker_runtimes", lambda docker: (True, {"runc"}, "")
+    )
+
+    assert _run(root, "diagnose") == 0
+
+    output = capsys.readouterr().out
+    assert "GPU-Prüfung" in output
+    assert "Container Toolkit" in output
 

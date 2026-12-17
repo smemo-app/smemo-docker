@@ -161,8 +161,26 @@ aktualisiert (Kommentare bleiben, vorher entsteht `.env.bak`); ein anschließend
   (GPU-Reservation für `api` + `ollama`); das api-Image wird mit
   `SMEMO_CUDA=1` gebaut (cuBLAS/cuDNN für CTranslate2, ca. +1 GB).
 * Voraussetzungen: NVIDIA-Treiber; Linux: `nvidia-container-toolkit`,
-  Windows: Docker Desktop (WSL2) mit GPU-Support. macOS/AMD werden nicht
-  unterstützt.
+  Windows: Docker Desktop (WSL2) mit GPU-Support. AMD-GPUs werden erkannt,
+  aber nicht beschleunigt (offizielle faster-whisper/CTranslate2-Wheels ohne
+  ROCm) – Smemo startet dann auf der CPU.
+* `start`/`update` prüfen vor dem Start **Treiber und Docker-Runtime**
+  (`docker info`, Runtime `nvidia`). Fehlt das Container Toolkit, meldet
+  `control.py` die Ursache und startet automatisch auf CPU (int8); der
+  GPU-Wunsch bleibt in der `.env` gespeichert. `control.py hardware` und
+  `control.py diagnose` zeigen den vollständigen Prüfbericht.
+* Typischer Docker-Fehler `could not select device driver "nvidia" with
+  capabilities: [[gpu]]` – Treiber ist da, aber die Docker-Runtime fehlt:
+  ```bash
+  # Debian/Ubuntu (Fedora/RHEL: dnf install nvidia-container-toolkit)
+  sudo apt-get install -y nvidia-container-toolkit
+  sudo nvidia-ctk runtime configure --runtime=docker
+  sudo systemctl restart docker
+  docker run --rm --gpus all hello-world   # muss erfolgreich sein
+  ```
+  Windows: Docker Desktop aktualisieren, WSL2-Backend + WSL-Integration
+  aktivieren, `wsl --update`, Docker Desktop neu starten. macOS wird nicht
+  unterstützt; AMD läuft ohne GPU-Beschleunigung auf der CPU.
 * Die Wahl steht in `.env`/`config/config.json` (`SMEMO_GPU`,
   `SMEMO_WHISPER_DEVICE`, `SMEMO_WHISPER_COMPUTE_TYPE`) und bleibt beim
   Autostart erhalten (`control.py service install` übernimmt sie und schreibt

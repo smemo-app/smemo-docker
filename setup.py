@@ -1627,9 +1627,11 @@ def collect_answers(
     else:
         gpu = existing_gpu
     if gpu and not gpu_possible:
+        reason = _gpu_preflight()[1]
         note(
-            "Keine NVIDIA-GPU erkannt (nvidia-smi) - die Transkription laeuft "
-            "auf der CPU."
+            "Keine NVIDIA-GPU oder Docker-GPU-Unterstuetzung erkannt"
+            + (f" ({reason})" if reason else "")
+            + " - die Transkription laeuft auf der CPU."
         )
         gpu = False
 
@@ -1665,23 +1667,28 @@ def collect_answers(
     )
 
 
-def _gpu_available() -> bool:
-    """NVIDIA-GPU auf dem Host? (GPU-Option nur dann anbieten)"""
+def _gpu_preflight() -> tuple[bool, str]:
+    """GPU-Vorprüfung über control.py (NVIDIA-Treiber + Docker-Runtime)."""
     try:
         import control  # gleicher Ordner wie setup.py
-    except Exception:  # pragma: no cover - z. B. Installer-Image
-        return False
+    except Exception:  # noqa: BLE001 - z. B. Installer-Image
+        return False, "control.py nicht verfuegbar"
     try:
-        return bool(control.gpu_available())
-    except Exception:  # noqa: BLE001 - Erkennung darf das Setup nie stoppen
-        return False
+        return control.gpu_setup_ready()
+    except Exception as exc:  # noqa: BLE001 - Erkennung darf das Setup nie stoppen
+        return False, f"GPU-Pruefung fehlgeschlagen: {exc}"
+
+
+def _gpu_available() -> bool:
+    """NVIDIA-GPU inkl. Docker-Runtime? (GPU-Option nur dann anbieten)"""
+    return _gpu_preflight()[0]
 
 
 def _platform_supports_service() -> bool:
     """Autostart nur auf dem Host mit bekannter Plattform anbieten."""
     try:
         import control  # gleicher Ordner wie setup.py
-    except Exception:  # pragma: no cover - z. B. Installer-Image
+    except Exception:  # noqa: BLE001 - z. B. Installer-Image
         return False
     try:
         return control.platform_kind() in {"windows", "systemd", "launchd"}
@@ -2170,7 +2177,7 @@ def _enable_autostart(answers: Answers) -> tuple[str, str]:
     """Autostart-Dienst einrichten (Windows-Aufgabe, systemd oder launchd)."""
     try:
         import control  # gleicher Ordner wie setup.py
-    except Exception as exc:  # pragma: no cover - z. B. Installer-Image
+    except Exception as exc:  # noqa: BLE001 - z. B. Installer-Image
         return "", f"Autostart: control.py nicht verfuegbar ({exc})."
     try:
         ok, message = control.install_service(

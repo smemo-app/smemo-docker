@@ -27,6 +27,7 @@ Menüpunkt) schreibt die Werte in die ``.env``.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import shutil
@@ -37,6 +38,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 from xml.sax import saxutils
 
 COMPOSE_NAME = "docker-compose.yml"
@@ -231,6 +233,197 @@ def gpu_available() -> bool:
     return int(result.returncode) == 0 and "GPU" in str(result.stdout)
 
 
+def amd_gpu_available() -> tuple[bool, str]:
+    """AMD-GPU/ROCm auf dem Host erkennen (nur Linux, nur Diagnose)."""
+    if sys.platform == "darwin" or os.name == "nt":
+        return False, "AMD/ROCm wird unter Windows/macOS nicht unterstützt."
+    tools = [name for name in ("rocm-smi", "rocminfo") if shutil.which(name)]
+    if tools:
+        return True, ", ".join(tools) + " gefunden"
+    if Path("/dev/kfd").exists():
+        return True, "/dev/kfd vorhanden"
+    return False, "keine ROCm-Geräte/-Werkzeuge gefunden"
+
+
+#: Hinweise für die häufigste Ursache: NVIDIA-Treiber da, Docker-Runtime fehlt.
+NVIDIA_TOOLKIT_HINTS = (
+    "Linux (Debian/Ubuntu): sudo apt-get install -y nvidia-container-toolkit",
+    "  sudo nvidia-ctk runtime configure --runtime=docker",
+    "  sudo systemctl restart docker",
+    "Prüfen: docker run --rm --gpus all hello-world",
+)
+
+
+def _docker_runtimes(docker: str) -> tuple[bool, set[str], str]:
+    """Docker-Daemon erreichbar? Registrierte Runtimes (z. B. ``nvidia``)."""
+    try:
+        result = subprocess.run(
+            [docker, "info", "--format", "{{json .Runtimes}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, set(), f"Docker nicht erreichbar: {exc}"
+    stdout = str(getattr(result, "stdout", "") or "").strip()
+    if int(getattr(result, "returncode", 1)) != 0:
+        detail = str(
+            getattr(result, "stderr", "") or stdout or "docker info fehlgeschlagen"
+        ).strip()
+        return False, set(), detail[:300]
+    try:
+        payload = json.loads(stdout or "{}")
+    except ValueError:
+        return True, set(), "Docker-Runtimes nicht lesbar."
+    runtimes = (
+        {str(key).lower() for key in payload} if isinstance(payload, dict) else set()
+    )
+    return True, runtimes, ""
+
+
+def _docker_gpu_smoke_test(docker: str) -> tuple[bool, str]:
+    """Funktionstest ohne CUDA-Image: validiert ``--gpus all`` bei Docker."""
+    try:
+        result = subprocess.run(
+            [docker, "run", "--rm", "--gpus", "all", "hello-world"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    if int(getattr(result, "returncode", 1)) == 0:
+        return True, ""
+    output = str(
+        getattr(result, "stderr", "") or getattr(result, "stdout", "") or ""
+    ).strip()
+    return False, output[:300]
+
+
+def docker_gpu_ready(docker: str | None) -> tuple[bool, str]:
+    """Ist die NVIDIA-Runtime im Docker-Daemon registriert?"""
+    if not docker:
+        return False, "Docker-CLI nicht gefunden."
+    reachable, runtimes, detail = _docker_runtimes(docker)
+    if not reachable:
+        return False, detail or "Docker nicht erreichbar."
+    if "nvidia" in runtimes:
+        return True, ""
+    return False, (
+        "Docker-Runtime 'nvidia' fehlt (NVIDIA Container Toolkit nicht "
+        "installiert oder Docker nicht neu gestartet)."
+    )
+
+
+def gpu_setup_ready() -> tuple[bool, str]:
+    """Für ``setup.py``: GPU nur anbieten, wenn Treiber + Docker-Runtime ok."""
+    if not gpu_available():
+        return False, "keine NVIDIA-GPU (nvidia-smi) gefunden"
+    wanted = (os.environ.get("SMEMO_DOCKER") or "docker").strip()
+    docker = shutil.which(wanted)
+    if not docker:
+        return False, "Docker-CLI nicht gefunden"
+    return docker_gpu_ready(docker)
+
+
+def gpu_support_report(
+    docker: str | None = None, *, functional_test: bool = False
+) -> dict[str, Any]:
+    """Gesamtbild: NVIDIA-Treiber, AMD/ROCm, Docker-Runtime und Nutzbarkeit."""
+    nvidia = bool(gpu_available())
+    amd, amd_detail = amd_gpu_available()
+    report: dict[str, Any] = {
+        "nvidia_driver": nvidia,
+        "amd": amd,
+        "amd_detail": amd_detail,
+        "vendor": "nvidia" if nvidia else ("amd" if amd else ""),
+        "docker_reachable": False,
+        "docker_runtime": False,
+        "usable": False,
+        "missing": [],
+        "hints": [],
+        "detail": "",
+    }
+    if not nvidia:
+        if amd:
+            report["missing"].append(
+                "AMD-GPU-Beschleunigung für Whisper (offizielle "
+                "CTranslate2-/faster-whisper-Wheels ohne ROCm)"
+            )
+            report["hints"].append(
+                "Smemo nutzt auf AMD die CPU; die AMD-Erkennung dient nur "
+                "der Diagnose."
+            )
+        else:
+            report["missing"].append("NVIDIA-GPU (nvidia-smi nicht gefunden)")
+        return report
+
+    if not docker:
+        report["missing"].append("Docker-CLI nicht gefunden")
+        return report
+
+    reachable, runtimes, detail = _docker_runtimes(docker)
+    report["docker_reachable"] = reachable
+    if not reachable:
+        report["missing"].append("Docker nicht erreichbar")
+        report["detail"] = detail
+        return report
+
+    report["docker_runtime"] = "nvidia" in runtimes
+    if not report["docker_runtime"]:
+        report["missing"].append(
+            "NVIDIA Container Toolkit (Docker-Runtime 'nvidia')"
+        )
+        report["hints"].extend(NVIDIA_TOOLKIT_HINTS)
+        return report
+
+    report["usable"] = True
+    if functional_test:
+        ok, smoke_detail = _docker_gpu_smoke_test(docker)
+        if not ok:
+            report["usable"] = False
+            report["missing"].append("Docker-GPU-Funktionstest (--gpus all)")
+            report["detail"] = smoke_detail
+            report["hints"].append("Prüfen: docker run --rm --gpus all hello-world")
+    return report
+
+
+def print_gpu_report(report: Mapping[str, Any], *, file: Any = None) -> None:
+    """GPU-Prüfbericht ausgeben (Konsole, bei Fehlern auch stderr)."""
+    stream = file or sys.stdout
+    print("GPU-Prüfung:", file=stream)
+    print(
+        f"  NVIDIA-Treiber: {'ja' if report.get('nvidia_driver') else 'nein'}",
+        file=stream,
+    )
+    amd_line = "ja" if report.get("amd") else "nein"
+    if report.get("amd"):
+        amd_line = f"ja ({report.get('amd_detail')})"
+    print(f"  AMD/ROCm:       {amd_line}", file=stream)
+    if report.get("nvidia_driver"):
+        print(
+            "  Docker:         "
+            + ("erreichbar" if report.get("docker_reachable") else "nicht erreichbar"),
+            file=stream,
+        )
+        print(
+            "  NVIDIA-Runtime: "
+            + ("ok" if report.get("docker_runtime") else "fehlt"),
+            file=stream,
+        )
+    state = "nutzbar (NVIDIA/CUDA)" if report.get("usable") else "nicht nutzbar"
+    print(f"  Ergebnis:       {state}", file=stream)
+    for item in report.get("missing") or ():
+        print(f"  - fehlt: {item}", file=stream)
+    for hint in report.get("hints") or ():
+        print(f"  {hint}", file=stream)
+    detail = str(report.get("detail") or "").strip()
+    if detail:
+        print(f"  Details: {detail}", file=stream)
+
+
 def hardware_from_env(env: Mapping[str, str]) -> str:
     """Hardware aus der ``.env`` ableiten (``SMEMO_GPU``/``whisper_device``)."""
     flag = (env.get("SMEMO_GPU") or "").strip().lower()
@@ -352,15 +545,19 @@ def run_hardware(
     explicit: str | None = None,
     ask: bool = False,
     dry_run: bool = False,
+    docker: str | None = None,
 ) -> int:
     """Hardware anzeigen oder dauerhaft umstellen (``hardware``/Menüpunkt)."""
-    available = gpu_available()
+    functional = bool(docker) and (explicit is not None or ask)
+    report = gpu_support_report(docker, functional_test=functional)
+    print_gpu_report(report)
     current = hardware_from_env(env)
-    print(f"Erkannte Hardware: {'NVIDIA-GPU' if available else 'keine NVIDIA-GPU'}")
     print(f".env:              {hardware_label(current)}")
-    if current == HARDWARE_GPU and not available:
+    nvidia = bool(report["nvidia_driver"])
+    usable = bool(report["usable"])
+    if current == HARDWARE_GPU and not usable:
         print(
-            "[!] .env verlangt GPU, aber keine NVIDIA-GPU erkannt – "
+            "[!] .env verlangt GPU, aber GPU ist aktuell nicht nutzbar – "
             "start/update nutzen CPU.",
             file=sys.stderr,
         )
@@ -368,11 +565,11 @@ def run_hardware(
     if explicit:
         target = explicit
     elif ask and sys.stdin.isatty():
-        if not available:
-            print("[ii] Keine NVIDIA-GPU erkannt – nur CPU möglich.")
-            target = HARDWARE_CPU
-        else:
+        if usable:
             target = ask_hardware(current)
+        else:
+            print("[ii] GPU ist aktuell nicht nutzbar – nur CPU möglich.")
+            target = HARDWARE_CPU
     else:
         print(
             "Umstellen: python control.py hardware --gpu|--cpu "
@@ -380,7 +577,7 @@ def run_hardware(
         )
         return 0
 
-    if target == HARDWARE_GPU and not available:
+    if target == HARDWARE_GPU and not nvidia:
         print(
             "[!] --gpu angefordert, aber keine NVIDIA-GPU erkannt – nutze CPU.",
             file=sys.stderr,
@@ -392,6 +589,12 @@ def run_hardware(
         print("[i] Probelauf: Hardware würde dauerhaft gespeichert.")
         return 0
     print(f"[ok] Hardware dauerhaft auf {hardware_label(target)} gesetzt: {target_path}")
+    if target == HARDWARE_GPU and not usable:
+        print(
+            "[!] GPU-Wunsch gespeichert, aber aktuell nicht nutzbar: start/update "
+            "läuft auf CPU, bis die oben genannten Voraussetzungen erfüllt sind.",
+            file=sys.stderr,
+        )
     print(
         "Übernehmen: python control.py update --yes "
         "(baut das passende Image) oder python control.py restart."
@@ -484,6 +687,14 @@ def find_docker(explicit: str | None = None) -> str:
             "oder --docker <pfad> setzen."
         )
     return found
+
+
+def find_docker_optional(explicit: str | None = None) -> str | None:
+    """Wie :func:`find_docker`, aber ohne Fehler (für Status/Diagnose)."""
+    try:
+        return find_docker(explicit)
+    except ControlError:
+        return None
 
 
 def _confirm_volumes(yes: bool) -> bool:
@@ -1401,6 +1612,7 @@ def run(args: argparse.Namespace) -> int:
             explicit=getattr(args, "hardware", None),
             ask=bool(getattr(args, "ask", False)),
             dry_run=dry,
+            docker=find_docker_optional(getattr(args, "docker", None)),
         )
 
     explicit_mode = (
@@ -1423,6 +1635,7 @@ def run(args: argparse.Namespace) -> int:
         mode = ask_mode(mode)
 
     service_action = getattr(args, "service_action", "")
+    docker = find_docker(getattr(args, "docker", None))
     hardware = resolve_hardware(
         args,
         env,
@@ -1432,6 +1645,26 @@ def run(args: argparse.Namespace) -> int:
         or (args.command == "service" and service_action == "install"),
     )
     gpu = hardware == HARDWARE_GPU
+    explicit_hardware = getattr(args, "hardware", None)
+    gpu_requested = (
+        hardware == HARDWARE_GPU
+        or explicit_hardware == HARDWARE_GPU
+        or (explicit_hardware is None and hardware_from_env(env) == HARDWARE_GPU)
+    )
+    starts_containers = args.command in {"start", "update", "restart"} or (
+        args.command == "service" and service_action == "install"
+    )
+    if gpu_requested and starts_containers:
+        report = gpu_support_report(docker)
+        if not report["usable"]:
+            print_gpu_report(report, file=sys.stderr)
+            print(
+                "[i] GPU nicht nutzbar – Fallback auf CPU (int8). "
+                "Der GPU-Wunsch bleibt in der .env gespeichert.",
+                file=sys.stderr,
+            )
+            hardware = HARDWARE_CPU
+            gpu = False
 
     if getattr(args, "hardware", None) and args.command in {"start", "update"} and not dry:
         print(
@@ -1440,7 +1673,6 @@ def run(args: argparse.Namespace) -> int:
         )
 
     files = compose_files(root, getattr(args, "file", None), mode=mode, gpu=gpu)
-    docker = find_docker(getattr(args, "docker", None))
     base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
     service = (getattr(args, "service", None) or "").strip() or None
     run_env = compose_env(env, mode=mode, hardware=hardware)
@@ -1484,6 +1716,8 @@ def run(args: argparse.Namespace) -> int:
         )
         print(f"Betriebsart:   {mode_label(mode)}")
         print(f"Hardware:      {'GPU (CUDA)' if gpu else 'CPU (int8)'}")
+        print("\n--- GPU-Prüfung ---")
+        print_gpu_report(gpu_support_report(docker, functional_test=True))
         code = _execute(
             [*base, "ps", "--all"], root, dry_run=dry, env=run_env
         )
