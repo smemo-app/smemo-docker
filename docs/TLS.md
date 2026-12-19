@@ -259,8 +259,11 @@ Danach ist Smemo unter `https://<host>:8443` erreichbar.
 | Android | `smemo-ca.cer` als „CA-Zertifikat" installieren (Einstellungen → Sicherheit) |
 | iOS | `smemo-ca.cer` als Profil installieren → Info → Zertifikatsvertrauen aktivieren |
 
-Hinweis (Mobile-App): Apps vertrauen Nutzer-CAs teils nur mit passender
-`network_security_config`; im System-Browser klappt es in der Regel.
+Hinweis (Mobile-App): iOS vertraut einer installierten und freigegebenen CA
+automatisch. Die Android-App bringt eine eigene `network_security_config` mit
+(`<certificates src="user"/>`, siehe `smemo-mobile/plugins/`), die installierte
+Nutzer-CAs einbezieht – ohne sie würde die App trotz installierter CA die
+Verbindung ablehnen. Im System-Browser klappt es in der Regel ebenfalls.
 
 **Aufnahme-Client (Python, Windows/Linux):** Ein **öffentliches** Zertifikat
 funktioniert ohne Einrichtung (System-Speicher über `truststore`, sonst `certifi`).
