@@ -248,6 +248,40 @@ def test_update_dry_run_prints_build_and_up(
     assert "--force-recreate" in output
 
 
+def test_update_stops_containers_before_rebuild(
+    root: Path, runner: FakeRunner
+) -> None:
+    code = control.main(
+        ["--root", str(root), "update", "--yes", "--no-pull", "--no-build"]
+    )
+
+    assert code == 0
+    # Erst anhalten, dann bauen/neu starten.
+    assert runner.calls[0][0][-1] == "stop"
+    assert "up" in runner.calls[-1][0]
+    assert "--force-recreate" in runner.calls[-1][0]
+
+
+def test_update_no_start_keeps_containers_stopped(
+    root: Path, runner: FakeRunner
+) -> None:
+    code = control.main(
+        [
+            "--root",
+            str(root),
+            "update",
+            "--yes",
+            "--no-pull",
+            "--no-build",
+            "--no-start",
+        ]
+    )
+
+    assert code == 0
+    assert runner.calls[0][0][-1] == "stop"
+    assert all("up" not in call[0] for call in runner.calls)
+
+
 def test_update_requires_yes_without_console(
     root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:

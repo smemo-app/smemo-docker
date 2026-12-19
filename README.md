@@ -468,9 +468,10 @@ Compose-Override und CA-Installation je Gerät: **[docs/TLS.md](docs/TLS.md)**.
 
 ## Update
 
-`python control.py update` holt den **aktuellen Git-Branch** (fast-forward,
-kein Branch-Wechsel) und baut das Image neu – damit kommen auch Änderungen aus
-dem Projekt-Repo (smemo-server) auf den neuesten Stand:
+`python control.py update` hält die Container zuerst an, holt den **aktuellen
+Git-Branch** (fast-forward, kein Branch-Wechsel) und baut das Image neu – damit
+kommen auch Änderungen aus dem Projekt-Repo (smemo-server) auf den neuesten
+Stand. Danach werden die Container standardmäßig wieder gestartet:
 
 ```bash
 python control.py update              # fragt vorher nach
@@ -478,13 +479,16 @@ python control.py update --yes        # unbeaufsichtigt (Cron/Task)
 python control.py update --ref dev    # bestimmten Branch/Tag bauen
 python control.py update --no-pull    # nur neu bauen/starten
 python control.py update --no-build   # nur neu starten
+python control.py update --no-start   # anhalten + aktualisieren, nicht neu starten
 ```
 
-Ablauf: `git pull --ff-only` im Compose-Ordner und – falls vorhanden – in
-`/install/smemo` bzw. `SMEMO_SRC`; danach Image-Build (Compose-Build mit
-`SMEMO_REF=<aktueller Branch>` und frischem Git-Clone, bzw. lokales `backend/`
-im Installer) und `up -d --force-recreate --wait`. Lokale Änderungen im Repo
-brechen den Pull mit Hinweis ab (bitte vorher committen/stashen).
+Ablauf: `docker compose stop` (Container anhalten), dann `git pull --ff-only` im
+Compose-Ordner und – falls vorhanden – in `/install/smemo` bzw. `SMEMO_SRC`;
+danach Image-Build (Compose-Build mit `SMEMO_REF=<aktueller Branch>` und frischem
+Git-Clone, bzw. lokales `backend/` im Installer) und `up -d --force-recreate
+--wait`. Mit `--no-start` bleiben die Container nach dem Update angehalten.
+Lokale Änderungen im Repo brechen den Pull mit Hinweis ab (bitte vorher
+committen/stashen).
 
 Alternative ohne `control.py`:
 

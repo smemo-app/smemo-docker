@@ -11,7 +11,7 @@ Beispiele::
     python control.py hardware --gpu      # dauerhaft auf GPU umstellen (.env)
     python control.py hardware            # erkannte/gespeicherte Hardware anzeigen
     python control.py start --lan-http    # LAN ohne TLS (nur Debug)
-    python control.py update --yes        # git pull (aktueller Branch) + Rebuild
+    python control.py update --yes        # stop + git pull (Branch) + Rebuild + Start
     python control.py service install     # Autostart beim Hochfahren/Anmelden
 
 Der Compose-Ordner wird über ``--root``, ``SMEMO_ROOT``, das aktuelle
@@ -1301,7 +1301,7 @@ def run_update(
     mode: str,
     gpu: bool = False,
 ) -> int:
-    """git pull (aktueller Branch) + Image neu bauen + Container neu starten."""
+    """Container anhalten, git pull (aktueller Branch) + Rebuild, optional starten."""
     dry = bool(getattr(args, "dry_run", False))
     if not getattr(args, "yes", False) and not dry:
         if not sys.stdin.isatty():
@@ -1309,11 +1309,25 @@ def run_update(
                 "Ohne Konsole nur mit --yes: python control.py update --yes"
             )
         answer = input(
-            "Neueste Version holen, Image bauen und Container neu starten? (j/N) "
+            "Container anhalten, neueste Version holen, Image bauen und danach "
+            "neu starten? (j/N) "
         )
         if answer.strip().lower() not in {"j", "ja", "y", "yes"}:
             print("Abgebrochen.")
             return 1
+
+    hardware = HARDWARE_GPU if gpu else HARDWARE_CPU
+    files = compose_files(root, getattr(args, "file", None), mode=mode, gpu=gpu)
+    base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
+    run_env = compose_env(env, mode=mode, hardware=hardware)
+
+    # Laufende Container zuerst anhalten, damit das Update nicht in den laufenden
+    # Dienst greift (Image/Container werden waehrend des Stops getauscht).
+    print("[i] Container anhalten ...")
+    if _execute([*base, "stop"], root, dry_run=dry, env=run_env) != 0:
+        raise ControlError(
+            "Anhalten vor dem Update fehlgeschlagen (docker compose stop)."
+        )
 
     if not getattr(args, "no_pull", False):
         sources = update_sources(root)
@@ -1328,8 +1342,6 @@ def run_update(
     if not ref:
         ref = git_branch(root) or "main"
     image = (env.get("SMEMO_API_IMAGE") or DEFAULT_API_IMAGE).strip()
-    files = compose_files(root, getattr(args, "file", None), mode=mode, gpu=gpu)
-    base = compose_prefix(docker, files, lan=(mode == LAN_TLS_MODE))
 
     if not getattr(args, "no_build", False):
         local_backend = root / "backend" / "Dockerfile"
@@ -1350,6 +1362,10 @@ def run_update(
     else:
         print("[ii] Build übersprungen (--no-build).")
 
+    if getattr(args, "no_start", False):
+        print("[ii] Start übersprungen (--no-start) – Container bleiben angehalten.")
+        return 0
+
     command = [
         *base,
         "up",
@@ -1363,7 +1379,7 @@ def run_update(
         command,
         root,
         dry_run=dry,
-        env=compose_env(env, mode=mode, hardware=HARDWARE_GPU if gpu else HARDWARE_CPU),
+        env=run_env,
     )
     if code != 0:
         raise ControlError(
@@ -1502,7 +1518,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python control.py                       # interaktives Menue\n"
             "  python control.py start --lan --build   # LAN/TLS, Image bauen\n"
             "  python control.py start --lan-http      # LAN ohne TLS (Debug)\n"
-            "  python control.py update --yes          # aktueller Branch + Rebuild\n"
+            "  python control.py update --yes          # stop + Branch + Rebuild + Start\n"
             "  python control.py service install       # Autostart einrichten\n"
             "  python control.py hardware --gpu       # dauerhaft auf GPU umstellen\n"
             "  python control.py stop | restart | status | logs -f | down\n"
@@ -1547,7 +1563,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     update = commands.add_parser(
         "update",
-        help="aktuellen Git-Branch aktualisieren, Image bauen, Container neu starten",
+        help="Container anhalten, aktuellen Git-Branch aktualisieren, Image bauen, "
+        "optional neu starten",
         parents=[common],
     )
     update.add_argument(
@@ -1558,6 +1575,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     update.add_argument(
         "--no-build", action="store_true", help="kein Image-Build (nur neu starten)"
+    )
+    update.add_argument(
+        "--no-start",
+        action="store_true",
+        help="nach dem Update nicht starten (Container bleiben angehalten)",
     )
 
     service = commands.add_parser(
@@ -1861,7 +1883,7 @@ def interactive_menu(raw: Sequence[str]) -> int:
         "3": ("Neustart", ["restart"]),
         "4": ("Status", ["status"]),
         "5": ("Logs (API)", ["logs"]),
-        "6": ("Update (aktueller Branch + Rebuild)", ["update"]),
+        "6": ("Update (anhalten, aktualisieren, Neustart)", ["update"]),
         "7": ("Autostart installieren", ["service", "install"]),
         "8": ("Autostart entfernen", ["service", "remove"]),
         "9": ("Autostart-Status", ["service", "status"]),
