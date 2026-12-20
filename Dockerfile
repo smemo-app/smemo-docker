@@ -48,10 +48,15 @@ FROM ${PYTHON_IMAGE} AS base
 # GPU-Support: mit SMEMO_CUDA=1 werden cuBLAS/cuDNN für CTranslate2 installiert.
 ARG SMEMO_CUDA=0
 
+# SMEMO_CUDA_BUILD hält fest, womit das Image gebaut wurde. control.py liest den
+# Wert (docker image inspect) und baut das Image bei GPU-Betrieb neu, wenn noch
+# keine CUDA-Bibliotheken enthalten sind – sonst findet CTranslate2 im Container
+# keine GPU und Whisper fällt still auf die CPU zurück.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    SMEMO_CUDA_BUILD=${SMEMO_CUDA}
 
 # ffmpeg für Format-Dekodierung (mp3/m4a/ogg/webm), libgomp für ctranslate2
 RUN apt-get update \

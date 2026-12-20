@@ -385,12 +385,55 @@ def test_start_gpu_adds_override_and_env(
 
     assert _run(root, "start", "--gpu") == 0
 
-    command, _ = runner.calls[0]
+    command, _ = runner.calls[-1]
     assert str(root / "docker-compose.gpu.yml") in command
-    assert runner.envs[0] is not None
-    assert runner.envs[0]["SMEMO_WHISPER_DEVICE"] == "cuda"
-    assert runner.envs[0]["SMEMO_WHISPER_COMPUTE_TYPE"] == "float16"
-    assert runner.envs[0]["SMEMO_GPU"] == "1"
+    assert runner.envs[-1] is not None
+    assert runner.envs[-1]["SMEMO_WHISPER_DEVICE"] == "cuda"
+    assert runner.envs[-1]["SMEMO_WHISPER_COMPUTE_TYPE"] == "float16"
+    assert runner.envs[-1]["SMEMO_GPU"] == "1"
+
+
+def test_start_gpu_rebuilds_image_without_cuda(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GPU gewünscht, aber Image ohne CUDA -> ``--build`` erzwingen."""
+    (root / "docker-compose.gpu.yml").write_text("services: {}\n", encoding="utf-8")
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(control, "image_cuda_built", lambda docker, image: False)
+
+    assert _run(root, "start", "--gpu") == 0
+
+    command = runner.calls[0][0]
+    assert "--build" in command
+
+
+def test_start_gpu_skips_rebuild_when_image_has_cuda(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bereits mit CUDA gebautes Image -> kein unnötiger Rebuild."""
+    (root / "docker-compose.gpu.yml").write_text("services: {}\n", encoding="utf-8")
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(control, "image_cuda_built", lambda docker, image: True)
+
+    assert _run(root, "start", "--gpu") == 0
+
+    command = runner.calls[0][0]
+    assert "--build" not in command
+
+
+def test_restart_gpu_rebuilds_image_without_cuda(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auch ``restart`` erhält das passende Image (Wechsel auf GPU)."""
+    (root / "docker-compose.gpu.yml").write_text("services: {}\n", encoding="utf-8")
+    monkeypatch.setattr(control, "gpu_available", lambda: True)
+    monkeypatch.setattr(control, "image_cuda_built", lambda docker, image: False)
+
+    assert _run(root, "restart", "--gpu") == 0
+
+    command = runner.calls[0][0]
+    assert "--force-recreate" in command
+    assert "--build" in command
 
 
 def test_start_gpu_without_gpu_falls_back(

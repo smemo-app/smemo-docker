@@ -597,8 +597,8 @@ def run_hardware(
             file=sys.stderr,
         )
     print(
-        "Übernehmen: python control.py update --yes "
-        "(baut das passende Image) oder python control.py restart."
+        "Übernehmen: python control.py update --yes oder python control.py "
+        "start/restart – das Image wird bei GPU-Bedarf automatisch neu gebaut."
     )
     return 0
 
@@ -676,6 +676,48 @@ def compose_env(
         if key.startswith("SMEMO_"):
             overrides.setdefault(key, value)
     return overrides
+
+
+def image_cuda_built(docker: str, image: str) -> bool:
+    """Wurde das api-Image mit CUDA-Bibliotheken gebaut (``SMEMO_CUDA=1``)?
+
+    Der Wert steckt als ``SMEMO_CUDA_BUILD`` in den Image-Umgebungsvariablen
+    (siehe Dockerfile). Fehlt er oder ist er ``0``, enthält das Image kein
+    cuBLAS/cuDNN – CTranslate2 findet dann im Container keine GPU und Whisper
+    fällt still auf die CPU zurück. In dem Fall muss das Image neu gebaut
+    werden.
+    """
+    try:
+        result = subprocess.run(
+            [
+                docker,
+                "image",
+                "inspect",
+                "--format",
+                "{{range .Config.Env}}{{println .}}{{end}}",
+                image,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "SMEMO_CUDA_BUILD=1" in (result.stdout or "")
+
+
+def needs_cuda_build(docker: str, gpu: bool, env: Mapping[str, str]) -> bool:
+    """Muss das api-Image für GPU-Betrieb neu gebaut werden?
+
+    Nur relevant, wenn GPU gewünscht ist: dann muss das Image die CUDA-
+    Bibliotheken enthalten. Ist das nicht nachweisbar, erzwingt der Aufrufer
+    ein ``--build`` (dank Layer-Cache schnell, sofern schon einmal gebaut).
+    """
+    if not gpu:
+        return False
+    image = (env.get("SMEMO_API_IMAGE") or DEFAULT_API_IMAGE).strip()
+    return not image_cuda_built(docker, image)
 
 
 def find_docker(explicit: str | None = None) -> str:
@@ -1905,7 +1947,8 @@ def run(args: argparse.Namespace) -> int:
             "--wait-timeout",
             str(args.timeout),
         ]
-        if args.build:
+        # GPU gewünscht, aber das Image enthält noch kein CUDA? Dann neu bauen.
+        if args.build or needs_cuda_build(docker, gpu, run_env):
             command.append("--build")
         if service:
             command.append(service)
@@ -1928,6 +1971,9 @@ def run(args: argparse.Namespace) -> int:
                 "--wait-timeout",
                 str(DEFAULT_TIMEOUT),
             ]
+            # Nach dem Wechsel auf GPU muss das Image ggf. erst CUDA erhalten.
+            if needs_cuda_build(docker, gpu, run_env):
+                command.append("--build")
             if service:
                 command.append(service)
     elif args.command == "status":
