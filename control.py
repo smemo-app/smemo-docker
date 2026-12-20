@@ -1559,6 +1559,24 @@ def run_update(
     else:
         print("[ii] git pull übersprungen (--no-pull).")
 
+    # Ollama-Image mit aktualisieren: Compose zieht ein bereits vorhandenes
+    # ``:latest``-Image bei ``up`` nicht erneut – ohne expliziten Pull bliebe
+    # Ollama auf dem alten Stand. Fehler (z. B. offline) sind nicht fatal, damit
+    # das Update nicht daran scheitert.
+    if not getattr(args, "no_ollama_pull", False):
+        print("[i] Ollama-Image aktualisieren (neueste Version) ...")
+        pull_code = _execute(
+            [*base, "pull", "ollama"], root, dry_run=dry, env=run_env
+        )
+        if pull_code != 0:
+            print(
+                "[!] Ollama-Image konnte nicht aktualisiert werden – "
+                "es wird das vorhandene Image verwendet.",
+                file=sys.stderr,
+            )
+    else:
+        print("[ii] Ollama-Pull übersprungen (--no-ollama-pull).")
+
     ref = (getattr(args, "ref", None) or env.get("SMEMO_REF") or "").strip()
     if not ref:
         ref = git_branch(root) or "main"
@@ -1805,6 +1823,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     update.add_argument(
         "--no-build", action="store_true", help="kein Image-Build (nur neu starten)"
+    )
+    update.add_argument(
+        "--no-ollama-pull",
+        action="store_true",
+        help="Ollama-Image nicht aktualisieren (nur Repo/Server-Image)",
     )
     update.add_argument(
         "--no-start",

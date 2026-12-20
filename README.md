@@ -470,24 +470,36 @@ Compose-Override und CA-Installation je Gerät: **[docs/TLS.md](docs/TLS.md)**.
 
 `python control.py update` hält die Container zuerst an, aktualisiert das
 Compose-Repo und baut das Image neu – damit kommen auch Änderungen aus dem
-Projekt-Repo (smemo-server) auf den neuesten Stand. Danach werden die Container
-standardmäßig wieder gestartet:
+Projekt-Repo (smemo-server) auf den neuesten Stand. Zusätzlich wird das
+**Ollama-Image** auf den neuesten Stand gezogen (siehe unten). Danach werden die
+Container standardmäßig wieder gestartet:
 
 ```bash
-python control.py update                # fragt vorher nach
-python control.py update --yes          # unbeaufsichtigt (Cron/Task)
-python control.py update --branch dev   # auf Branch "dev" wechseln (danach neu bauen)
-python control.py update --ref v1.2.3   # bestimmte Projekt-Ref (Tag/Branch) bauen
-python control.py update --no-pull      # nur neu bauen/starten
-python control.py update --no-build     # nur neu starten
-python control.py update --no-start     # anhalten + aktualisieren, nicht neu starten
+python control.py update                  # fragt vorher nach
+python control.py update --yes            # unbeaufsichtigt (Cron/Task)
+python control.py update --branch dev     # auf Branch "dev" wechseln (danach neu bauen)
+python control.py update --ref v1.2.3     # bestimmte Projekt-Ref (Tag/Branch) bauen
+python control.py update --no-pull        # nur neu bauen/starten
+python control.py update --no-build       # nur neu starten
+python control.py update --no-start       # anhalten + aktualisieren, nicht neu starten
+python control.py update --no-ollama-pull # Ollama-Image nicht aktualisieren
 ```
 
 Ablauf: `docker compose stop` (Container anhalten), dann das Compose-Repo
 aktualisieren und – falls vorhanden – `/install/smemo` bzw. `SMEMO_SRC`;
-danach Image-Build (Compose-Build mit `SMEMO_REF=<aktueller Branch>` und frischem
-Git-Clone, bzw. lokales `backend/` im Installer) und `up -d --force-recreate
---wait`. Mit `--no-start` bleiben die Container nach dem Update angehalten.
+anschließend `docker compose pull ollama` (neueste Ollama-Version) und der
+Image-Build (Compose-Build mit `SMEMO_REF=<aktueller Branch>` und frischem
+Git-Clone, bzw. lokales `backend/` im Installer), zuletzt `up -d
+--force-recreate --wait`. Mit `--no-start` bleiben die Container nach dem Update
+angehalten.
+
+> **Ollama mit aktualisieren:** Da das Ollama-Image als `ollama/ollama:latest`
+> läuft, würde Compose ein bereits vorhandenes Image beim Start **nicht** erneut
+> ziehen – Ollama bliebe auf dem alten Stand. Das Update ruft deshalb explizit
+> `docker compose pull ollama` auf (per `--no-ollama-pull` abschaltbar). Ist kein
+> Netz verfügbar, ist das nicht fatal: Es wird dann das vorhandene Image
+> verwendet. Eine feste Version pinnt man über
+> `SMEMO_OLLAMA_IMAGE=ollama/ollama:<version>` in der `.env`.
 
 **Lokale Änderungen brechen das Update nicht mehr ab.** Vor dem Aktualisieren
 werden sie automatisch in einem `git stash` gesichert und der Arbeitsbaum

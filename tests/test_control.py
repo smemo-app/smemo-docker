@@ -264,6 +264,75 @@ def test_update_stops_containers_before_rebuild(
     assert "--force-recreate" in runner.calls[-1][0]
 
 
+def test_update_pulls_ollama_image(root: Path, runner: FakeRunner) -> None:
+    """Beim Update wird auch das Ollama-Image auf den neuesten Stand gezogen."""
+    code = control.main(
+        [
+            "--root",
+            str(root),
+            "update",
+            "--yes",
+            "--no-pull",
+            "--no-build",
+            "--no-start",
+        ]
+    )
+
+    assert code == 0
+    commands = [call[0] for call in runner.calls]
+    assert any(command[-2:] == ["pull", "ollama"] for command in commands)
+
+
+def test_update_can_skip_ollama_pull(root: Path, runner: FakeRunner) -> None:
+    code = control.main(
+        [
+            "--root",
+            str(root),
+            "update",
+            "--yes",
+            "--no-pull",
+            "--no-build",
+            "--no-start",
+            "--no-ollama-pull",
+        ]
+    )
+
+    assert code == 0
+    commands = [call[0] for call in runner.calls]
+    assert all("pull" not in command for command in commands)
+
+
+def test_update_tolerates_failed_ollama_pull(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ein fehlgeschlagener Ollama-Pull bricht das Update nicht ab."""
+
+    class FailOllamaPull(FakeRunner):
+        def __call__(self, command, *, cwd=None, check=False, env=None, **kwargs):
+            result = super().__call__(
+                command, cwd=cwd, check=check, env=env, **kwargs
+            )
+            if list(command)[-2:] == ["pull", "ollama"]:
+                result.returncode = 1
+            return result
+
+    monkeypatch.setattr(control.subprocess, "run", FailOllamaPull())
+
+    code = control.main(
+        [
+            "--root",
+            str(root),
+            "update",
+            "--yes",
+            "--no-pull",
+            "--no-build",
+            "--no-start",
+        ]
+    )
+
+    assert code == 0
+
+
 def test_update_no_start_keeps_containers_stopped(
     root: Path, runner: FakeRunner
 ) -> None:
@@ -891,6 +960,12 @@ def test_update_branch_argument_is_parsed() -> None:
     assert args.branch == "dev"
     args_short = parser.parse_args(["update", "-b", "main"])
     assert args_short.branch == "main"
+
+
+def test_update_no_ollama_pull_argument_is_parsed() -> None:
+    parser = control.build_parser()
+    assert parser.parse_args(["update"]).no_ollama_pull is False
+    assert parser.parse_args(["update", "--no-ollama-pull"]).no_ollama_pull is True
 
 
 def test_menu_can_update_to_other_branch(monkeypatch: pytest.MonkeyPatch) -> None:
