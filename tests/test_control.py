@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -735,4 +736,164 @@ def test_diagnose_includes_gpu_report(
     output = capsys.readouterr().out
     assert "GPU-Prüfung" in output
     assert "Container Toolkit" in output
+
+
+# ---------------------------------------------------------------------------
+# Update: Repo-Aktualisierung mit gesicherten/verworfenen Änderungen
+# ---------------------------------------------------------------------------
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True
+    )
+    return result.stdout
+
+
+def _make_repo(tmp_path: Path) -> Path:
+    """Bare-Remote + Klon mit den Branches ``main`` und ``dev``; liefert den Klon."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(
+        ["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True
+    )
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", str(remote), str(work)], check=True)
+    _git(work, "config", "user.email", "t@example.com")
+    _git(work, "config", "user.name", "Test")
+    (work / ".gitignore").write_text("data/\n", encoding="utf-8")
+    (work / "config").mkdir()
+    (work / "config" / "config.json").write_text('{"a": 1}\n', encoding="utf-8")
+    (work / "f.txt").write_text("v1\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-qm", "init")
+    _git(work, "push", "-q", "origin", "main")
+    _git(work, "checkout", "-qb", "dev")
+    (work / "f.txt").write_text("dev\n", encoding="utf-8")
+    _git(work, "commit", "-qam", "dev")
+    _git(work, "push", "-q", "origin", "dev")
+    _git(work, "checkout", "-q", "main")
+
+    local = tmp_path / "local"
+    subprocess.run(["git", "clone", "-q", str(remote), str(local)], check=True)
+    return local
+
+
+def test_update_repo_stashes_changes_and_keeps_config(tmp_path: Path) -> None:
+    local = _make_repo(tmp_path)
+    work = tmp_path / "work"
+
+    # Neue Fassung im Remote (das „echte“ Update).
+    (work / "f.txt").write_text("v2\n", encoding="utf-8")
+    _git(work, "commit", "-qam", "v2")
+    _git(work, "push", "-q", "origin", "main")
+
+    # Lokale Änderungen: versioniert, nicht versioniert und ignoriert.
+    (local / "f.txt").write_text("lokaler Edit\n", encoding="utf-8")
+    (local / "config" / "config.json").write_text('{"a": 99}\n', encoding="utf-8")
+    (local / "note.txt").write_text("untracked\n", encoding="utf-8")
+    (local / "data").mkdir()
+    (local / "data" / "keep.txt").write_text("bleibt\n", encoding="utf-8")
+    assert control.git_dirty(local) is True
+
+    message = control.update_repo(local)
+
+    assert "pull" in message
+    # Aktualisiert: lokale Änderung verworfen, Remote-Stand aktiv.
+    assert (local / "f.txt").read_text(encoding="utf-8") == "v2\n"
+    # Nicht versionierte Datei ist im Stash (nicht verloren).
+    assert not (local / "note.txt").exists()
+    assert "smemo-update" in _git(local, "stash", "list")
+    # Ignorierte Dateien bleiben unangetastet.
+    assert (local / "data" / "keep.txt").read_text(encoding="utf-8") == "bleibt\n"
+    # Geschützte Konfiguration wird wiederhergestellt.
+    assert (
+        local / "config" / "config.json"
+    ).read_text(encoding="utf-8") == '{"a": 99}\n'
+    assert control.git_dirty(local) is True  # config.json absichtlich geändert
+
+    # Der Stash enthält die geschützte Konfiguration nicht -> Pop bleibt konfliktfrei.
+    stashed_names = _git(local, "stash", "show", "--name-only", "stash@{0}")
+    assert "config.json" not in stashed_names
+
+
+def test_update_repo_switches_branch_and_discards(tmp_path: Path) -> None:
+    local = _make_repo(tmp_path)
+    (local / "f.txt").write_text("lokaler Edit\n", encoding="utf-8")
+
+    message = control.update_repo(local, branch="dev")
+
+    assert "dev" in message
+    assert control.git_branch(local) == "dev"
+    assert (local / "f.txt").read_text(encoding="utf-8") == "dev\n"
+
+
+def test_update_repo_dry_run_plans_without_touching(tmp_path: Path) -> None:
+    local = _make_repo(tmp_path)
+    (local / "f.txt").write_text("edit\n", encoding="utf-8")
+
+    message = control.update_repo(local, branch="dev", dry_run=True)
+
+    assert "checkout -B dev" in message
+    assert control.git_branch(local) == "main"
+    assert (local / "f.txt").read_text(encoding="utf-8") == "edit\n"
+
+
+def test_update_repo_without_git_is_skipped(tmp_path: Path) -> None:
+    assert "kein Git-Repository" in control.update_repo(tmp_path)
+
+
+def test_update_branch_argument_is_parsed() -> None:
+    parser = control.build_parser()
+    args = parser.parse_args(["update", "--branch", "dev"])
+    assert args.branch == "dev"
+    args_short = parser.parse_args(["update", "-b", "main"])
+    assert args_short.branch == "main"
+
+
+def test_menu_can_update_to_other_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control.sys, "stdin", FakeStdin(True))
+    calls: list[list[str]] = []
+
+    def fake_main(argv: list[str]) -> int:
+        calls.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(control, "main", fake_main)
+    answers = iter(["11", "dev", "0"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    assert control.interactive_menu([]) == 0
+    assert ["update", "--branch", "dev"] in calls
+
+
+def test_update_passes_branch_to_update_repo(
+    root: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / ".git").mkdir()
+    seen: dict[str, object] = {}
+
+    def fake_update_repo(path: Path, *, branch=None, dry_run: bool = False) -> str:
+        seen["path"] = path
+        seen["branch"] = branch
+        return "ok"
+
+    monkeypatch.setattr(control, "update_repo", fake_update_repo)
+
+    code = control.main(
+        [
+            "--root",
+            str(root),
+            "update",
+            "--yes",
+            "--branch",
+            "dev",
+            "--no-build",
+            "--no-start",
+        ]
+    )
+
+    assert code == 0
+    assert seen["branch"] == "dev"
+    assert seen["path"] == root.resolve()
+
+
+
 

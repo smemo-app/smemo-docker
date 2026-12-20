@@ -40,3 +40,11 @@ caddy/
 service/
 docker-compose.acme.yml
 !config/.env.example
+
+# Lokale, selbst gepflegte Dateien – ein Update darf sie nicht anfassen:
+#   setup.json                 Setup-Eingaben (Installer/Skript)
+#   docker-compose.override.yml  eigene Compose-Ergänzungen
+#   *.bak                      Sicherungen des Setups (.env.bak)
+setup.json
+docker-compose.override.yml
+*.bak

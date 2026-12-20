@@ -11,7 +11,8 @@ Beispiele::
     python control.py hardware --gpu      # dauerhaft auf GPU umstellen (.env)
     python control.py hardware            # erkannte/gespeicherte Hardware anzeigen
     python control.py start --lan-http    # LAN ohne TLS (nur Debug)
-    python control.py update --yes        # stop + git pull (Branch) + Rebuild + Start
+    python control.py update --yes        # stop + Repo aktualisieren + Rebuild + Start
+    python control.py update --branch dev # auf Branch dev wechseln (Änderungen gesichert)
     python control.py service install     # Autostart beim Hochfahren/Anmelden
 
 Der Compose-Ordner wird über ``--root``, ``SMEMO_ROOT``, das aktuelle
@@ -1253,29 +1254,165 @@ def git_dirty(path: Path) -> bool:
     return bool(str(getattr(result, "stdout", "") or "").strip())
 
 
-def pull_current_branch(path: Path, *, dry_run: bool = False) -> str:
-    """Aktuellen Branch per ``git pull --ff-only`` aktualisieren."""
-    branch = git_branch(path)
-    if branch is None:
-        return f"{path}: kein Git-Repository – Pull übersprungen."
+#: Lokale Konfigdateien, die ein Update nie verlieren darf: ihr Inhalt wird vor
+#: dem Verwerfen gesichert und danach wiederhergestellt – auch wenn die Datei
+#: versioniert ist (wie ``config/config.json``). Nicht versionierte Pfade
+#: (``config/.env``) sind zusätzlich über ``.gitignore`` geschützt.
+PROTECTED_LOCAL_FILES: tuple[str, ...] = ("config/config.json", "config/.env")
+
+#: Ersatz-Identität für ``git stash`` (ein Commit braucht Name/E-Mail; ein
+#: frisch installierter Host hat oft keine globale Git-Identität).
+_STASH_IDENTITY = ("-c", "user.name=Smemo Update", "-c", "user.email=smemo@localhost")
+
+
+def _read_protected(path: Path) -> dict[Path, bytes]:
+    """Inhalt der geschützten Konfigdateien merken (Datei -> Bytes)."""
+    saved: dict[Path, bytes] = {}
+    for name in PROTECTED_LOCAL_FILES:
+        file = path / name
+        if file.is_file():
+            saved[file] = file.read_bytes()
+    return saved
+
+
+def _restore_protected(
+    saved: Mapping[Path, bytes], *, dry_run: bool = False
+) -> list[Path]:
+    """Geschützte Konfigdateien zurückschreiben; gibt die geänderten zurück."""
+    restored: list[Path] = []
+    for file, data in saved.items():
+        try:
+            unchanged = file.read_bytes() == data
+        except FileNotFoundError:
+            unchanged = False
+        if unchanged:
+            continue
+        if not dry_run:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        restored.append(file)
+    return restored
+
+
+def _reset_protected(path: Path) -> None:
+    """Versionierte geschützte Dateien auf HEAD zurücksetzen.
+
+    Ihr Inhalt ist bereits in Erinnerung; so landen sie nicht im Stash und
+    ``git stash pop`` bleibt konfliktfrei. Nicht versionierte Pfade (z. B.
+    ``config/.env``) rührt Git ohnehin nicht an.
+    """
+    listed = _git(path, "ls-files", "--", *PROTECTED_LOCAL_FILES)
+    names = [line.strip() for line in str(getattr(listed, "stdout", "") or "").splitlines()]
+    names = [name for name in names if name]
+    if names:
+        _git(path, "checkout", "HEAD", "--", *names)
+
+
+def update_repo(
+    path: Path,
+    *,
+    branch: str | None = None,
+    dry_run: bool = False,
+) -> str:
+    """Ein Git-Repo aktualisieren – immer, auch mit lokalen Änderungen.
+
+    Ablauf: lokale Änderungen werden in einem ``git stash`` gesichert und der
+    Arbeitsbaum geleert (ignorierte Dateien wie ``.env``, ``config/.env``,
+    ``data/``, ``keys/``, ``certs/`` bleiben unangetastet), dann wird – mit
+    ``--branch`` – auf den gewünschten Branch gewechselt (verwerfend) oder der
+    aktuelle Branch per ``git pull --ff-only`` aktualisiert. Geschützte
+    Konfigdateien (z. B. ``config/config.json``) werden danach wiederhergestellt;
+    der Stash bleibt für ``git stash pop`` erhalten.
+    """
+    if not (path / ".git").exists():
+        return f"{path}: kein Git-Repository – übersprungen."
+
+    target = (branch or "").strip() or None
+    current = git_branch(path)
+
     if dry_run:
-        return f"+ git -C {path} pull --ff-only ({branch})"
+        steps = [
+            f"git -C {path} -c user.name=... stash push -u (lokale Änderungen sichern)"
+        ]
+        if target:
+            steps.append(f"git -C {path} fetch origin {target}")
+            steps.append(f"git -C {path} checkout -B {target} origin/{target}")
+        else:
+            steps.append(f"git -C {path} pull --ff-only ({current or 'HEAD'})")
+        return "+ " + " && + ".join(steps)
+
+    # 1) Geschützte Konfigdateien merken (überleben das Verwerfen).
+    saved = _read_protected(path)
+    # Versionierte davon auf HEAD setzen, damit sie nicht im Stash landen
+    # (kein Konflikt beim späteren ``git stash pop``); danach wiederherstellen.
+    _reset_protected(path)
+
+    # 2) Lokale Änderungen sichern und Arbeitsbaum leeren (ignorierte bleiben).
+    stashed = False
     if git_dirty(path):
-        raise ControlError(
-            f"{path}: lokale Änderungen auf '{branch}' – bitte committen/stashen "
-            "(oder --no-pull nutzen)."
+        message = f"smemo-update {time.strftime('%Y-%m-%d %H:%M:%S')}"
+        result = _git(
+            path, *_STASH_IDENTITY, "stash", "push", "--include-untracked", "-m", message
         )
+        if int(result.returncode) != 0:
+            stderr = str(getattr(result, "stderr", "") or "").strip()
+            raise ControlError(
+                f"{path}: lokale Änderungen konnten nicht gesichert werden: "
+                f"{stderr[:300]}"
+            )
+        stashed = True
+
     before = git_head(path)
-    result = _git(path, "pull", "--ff-only")
-    if int(result.returncode) != 0:
-        stderr = str(getattr(result, "stderr", "") or "").strip()
-        raise ControlError(
-            f"git pull fehlgeschlagen in {path} ({branch}): {stderr[:300]}"
-        )
+
+    # 3) Branch wechseln (verwerfend) oder aktuellen Branch aktualisieren.
+    if target:
+        fetch = _git(path, "fetch", "origin", target)
+        if int(fetch.returncode) != 0:
+            _restore_protected(saved)
+            stderr = str(getattr(fetch, "stderr", "") or "").strip()
+            raise ControlError(
+                f"git fetch origin {target} fehlgeschlagen in {path}: {stderr[:300]}"
+            )
+        checkout = _git(path, "checkout", "-B", target, f"origin/{target}")
+        if int(checkout.returncode) != 0:
+            _restore_protected(saved)
+            stderr = str(getattr(checkout, "stderr", "") or "").strip()
+            raise ControlError(
+                f"Branch-Wechsel nach '{target}' fehlgeschlagen in {path}: "
+                f"{stderr[:300]}"
+            )
+        action = f"Branch → '{target}'"
+    elif current is None:
+        _restore_protected(saved)
+        return f"{path}: detached HEAD – kein Pull (mit --branch <name> wechseln)."
+    else:
+        pull = _git(path, "pull", "--ff-only")
+        if int(pull.returncode) != 0:
+            _restore_protected(saved)
+            stderr = str(getattr(pull, "stderr", "") or "").strip()
+            raise ControlError(
+                f"git pull fehlgeschlagen in {path} ({current}): {stderr[:300]}"
+            )
+        action = f"pull ({current})"
+
     after = git_head(path)
-    if before and after and before == after:
-        return f"{path}: {branch} bereits aktuell ({after})."
-    return f"{path}: {branch} {before}..{after}."
+
+    # 4) Geschützte Konfigdateien wiederherstellen.
+    restored = _restore_protected(saved)
+
+    if before and after and before == after and not target:
+        detail = f"{current} bereits aktuell ({after})"
+    elif before and after:
+        detail = f"{action} {before}..{after}"
+    else:
+        detail = action
+    parts = [detail]
+    if stashed:
+        parts.append("lokale Änderungen gesichert (zurückholen: git stash pop)")
+    if restored:
+        names = ", ".join(str(p.relative_to(path)) for p in restored)
+        parts.append(f"Konfiguration erhalten: {names}")
+    return f"{path}: " + "; ".join(parts) + "."
 
 
 def update_sources(root: Path) -> list[Path]:
@@ -1301,7 +1438,7 @@ def run_update(
     mode: str,
     gpu: bool = False,
 ) -> int:
-    """Container anhalten, git pull (aktueller Branch) + Rebuild, optional starten."""
+    """Container anhalten, Repo aktualisieren (Branch-Wechsel möglich) + Rebuild."""
     dry = bool(getattr(args, "dry_run", False))
     if not getattr(args, "yes", False) and not dry:
         if not sys.stdin.isatty():
@@ -1331,10 +1468,11 @@ def run_update(
 
     if not getattr(args, "no_pull", False):
         sources = update_sources(root)
+        branch = (getattr(args, "branch", None) or "").strip() or None
         if not sources:
             print("[ii] Kein Git-Repository gefunden – Pull übersprungen.")
         for path in sources:
-            print(f"[i] {pull_current_branch(path, dry_run=dry)}")
+            print(f"[i] {update_repo(path, branch=branch, dry_run=dry)}")
     else:
         print("[ii] git pull übersprungen (--no-pull).")
 
@@ -1518,7 +1656,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python control.py                       # interaktives Menue\n"
             "  python control.py start --lan --build   # LAN/TLS, Image bauen\n"
             "  python control.py start --lan-http      # LAN ohne TLS (Debug)\n"
-            "  python control.py update --yes          # stop + Branch + Rebuild + Start\n"
+            "  python control.py update --yes          # stop + Repo aktualisieren + Rebuild\n"
+            "  python control.py update --branch dev   # auf Branch wechseln (Änderungen gesichert)\n"
             "  python control.py service install       # Autostart einrichten\n"
             "  python control.py hardware --gpu       # dauerhaft auf GPU umstellen\n"
             "  python control.py stop | restart | status | logs -f | down\n"
@@ -1563,9 +1702,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     update = commands.add_parser(
         "update",
-        help="Container anhalten, aktuellen Git-Branch aktualisieren, Image bauen, "
-        "optional neu starten",
+        help="Container anhalten, Repo aktualisieren (Branch-Wechsel möglich), "
+        "Image bauen, optional neu starten",
         parents=[common],
+    )
+    update.add_argument(
+        "--branch",
+        "-b",
+        default=None,
+        help="Compose-Repo auf diesen Branch wechseln (lokale Änderungen werden "
+        "gesichert und verworfen); der Server-Build nutzt danach diesen Branch "
+        "(außer SMEMO_REF/--ref ist gesetzt)",
     )
     update.add_argument(
         "--ref", default=None, help="Projekt-Ref für den Build (Default: aktueller Branch)"
@@ -1888,6 +2035,7 @@ def interactive_menu(raw: Sequence[str]) -> int:
         "8": ("Autostart entfernen", ["service", "remove"]),
         "9": ("Autostart-Status", ["service", "status"]),
         "10": ("Hardware umstellen (CPU/GPU)", ["hardware", "--ask"]),
+        "11": ("Update auf anderen Branch", ["update"]),
         "0": ("Beenden", []),
     }
     while True:
@@ -1906,6 +2054,16 @@ def interactive_menu(raw: Sequence[str]) -> int:
             continue
         label, extra = actions[choice]
         print(f"\n== {label} ==")
+        if choice == "11":
+            try:
+                branch = input("Branch-Name (leer = abbrechen): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if not branch:
+                print("Abgebrochen.")
+                continue
+            extra = ["update", "--branch", branch]
         code = main([*raw, *extra])
         if code != 0:
             print(f"[i] Beendet mit Code {code}.")
