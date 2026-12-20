@@ -490,12 +490,19 @@ Git-Clone, bzw. lokales `backend/` im Installer) und `up -d --force-recreate
 Lokale Änderungen im Repo brechen den Pull mit Hinweis ab (bitte vorher
 committen/stashen).
 
+> **Branch ⇄ Server-Ref:** Dieses Compose-Repo holt den Server-Code beim
+> Image-Build per Git (`SMEMO_REF`). In diesem Branch ist der Standard-Ref auf
+> `sst` gesetzt – wer hier auf `sst` steht und `docker compose up -d --build`
+> (oder `python control.py update`) ausführt, baut damit automatisch
+> `smemo-server@sst`. `control.py` nimmt ohnehin den **aktuellen Branch** dieses
+> Repos als Ref. Ein anderer Server-Ref lässt sich per `SMEMO_REF=<branch|tag>`
+> in der `.env` überschreiben.
+
 Alternative ohne `control.py`:
 
 ```bash
 # Variante Compose (Weg 1): Projekt neu bauen und Container neu starten
-docker compose build --no-cache
-docker compose up -d --wait
+docker compose build --no-cachedocker compose up -d --wait
 
 # Variante Installer (Weg 2)
 SMEMO_UPDATE=1 ./setup.sh

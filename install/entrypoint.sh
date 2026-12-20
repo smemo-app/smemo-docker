@@ -19,7 +19,7 @@
 set -eu
 
 REPO="${SMEMO_REPO:-https://github.com/smemo-app/smemo-server.git}"
-REF="${SMEMO_REF:-main}"
+REF="${SMEMO_REF:-sst}"
 SRC="${SMEMO_SRC:-/install/smemo}"
 COMPOSE="docker-compose.yml"
 IMAGE="${SMEMO_API_IMAGE:-smemo/api:headless}"

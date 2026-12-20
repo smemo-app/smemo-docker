@@ -48,7 +48,7 @@ services:
       dockerfile: Dockerfile
       args:
         SMEMO_REPO: ${SMEMO_REPO:-https://github.com/smemo-app/smemo-server.git}
-        SMEMO_REF: ${SMEMO_REF:-main}
+        SMEMO_REF: ${SMEMO_REF:-sst}
         SMEMO_GIT_TOKEN: ${SMEMO_GIT_TOKEN:-}
         # Basis-Image festlegen (für reproduzierbare Builds auf Digest pinnen).
         PYTHON_IMAGE: ${SMEMO_PYTHON_IMAGE:-python:3.12-slim}

@@ -16,7 +16,7 @@
 # Projektordner als Build-Context ist nicht nötig.
 
 ARG SMEMO_REPO=https://github.com/smemo-app/smemo-server.git
-ARG SMEMO_REF=main
+ARG SMEMO_REF=sst
 # Basis-Image ist überschreibbar/pinnbar (Digest statt Tag empfohlen):
 #   docker build --build-arg PYTHON_IMAGE=python:3.12.8-slim@sha256:...
 ARG PYTHON_IMAGE=python:3.12-slim
