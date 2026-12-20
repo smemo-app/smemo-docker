@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -804,6 +805,7 @@ def _make_repo(tmp_path: Path) -> Path:
     (work / ".gitignore").write_text("data/\n", encoding="utf-8")
     (work / "config").mkdir()
     (work / "config" / "config.json").write_text('{"a": 1}\n', encoding="utf-8")
+    (work / "config" / ".env.example").write_text("example\n", encoding="utf-8")
     (work / "f.txt").write_text("v1\n", encoding="utf-8")
     _git(work, "add", "-A")
     _git(work, "commit", "-qm", "init")
@@ -936,6 +938,53 @@ def test_update_passes_branch_to_update_repo(
     assert code == 0
     assert seen["branch"] == "dev"
     assert seen["path"] == root.resolve()
+
+
+_RUNS_AS_ROOT = getattr(os, "geteuid", lambda: 1)() == 0
+
+
+@pytest.mark.skipif(_RUNS_AS_ROOT, reason="root umgeht Dateirechte")
+def test_update_repo_tolerates_readonly_config(tmp_path: Path) -> None:
+    """``config/`` kann 'root' gehören (Setup per sudo) - Update läuft trotzdem."""
+    local = _make_repo(tmp_path)
+    work = tmp_path / "work"
+
+    (work / "f.txt").write_text("v2\n", encoding="utf-8")
+    _git(work, "commit", "-qam", "v2")
+    _git(work, "push", "-q", "origin", "main")
+
+    (local / "f.txt").write_text("lokaler Edit\n", encoding="utf-8")
+    (local / "config" / ".env.example").write_text("lokal\n", encoding="utf-8")
+    os.chmod(local / "config", 0o555)
+    try:
+        message = control.update_repo(local)
+    finally:
+        os.chmod(local / "config", 0o755)
+
+    assert "pull" in message
+    # Nicht schreibbare Dateien unter config/ blockieren das Update nicht.
+    assert (local / "f.txt").read_text(encoding="utf-8") == "v2\n"
+    assert (local / "config" / ".env.example").read_text(encoding="utf-8") == "lokal\n"
+
+
+@pytest.mark.skipif(_RUNS_AS_ROOT, reason="root umgeht Dateirechte")
+def test_update_repo_reports_permission_hint(tmp_path: Path) -> None:
+    """Bei fehlenden Rechten außerhalb config/ gibt es einen chown-Hinweis."""
+    local = _make_repo(tmp_path)
+    (local / "sub").mkdir()
+    (local / "sub" / "x.txt").write_text("a\n", encoding="utf-8")
+    _git(local, "add", "-A")
+    _git(local, "commit", "-qm", "sub")
+    (local / "sub" / "x.txt").write_text("b\n", encoding="utf-8")
+    os.chmod(local / "sub", 0o555)
+    try:
+        with pytest.raises(control.ControlError) as excinfo:
+            control.update_repo(local)
+    finally:
+        os.chmod(local / "sub", 0o755)
+
+    assert "chown" in str(excinfo.value)
+
 
 
 

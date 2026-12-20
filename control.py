@@ -1325,15 +1325,40 @@ def _restore_protected(
     for file, data in saved.items():
         try:
             unchanged = file.read_bytes() == data
-        except FileNotFoundError:
+        except OSError:
             unchanged = False
         if unchanged:
             continue
         if not dry_run:
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(data)
+            try:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+            except OSError as exc:
+                print(
+                    f"[!] {file} konnte nicht wiederhergestellt werden: {exc}",
+                    file=sys.stderr,
+                )
+                continue
         restored.append(file)
     return restored
+
+
+def _stash_count(path: Path) -> int:
+    """Anzahl der vorhandenen Stashes (``git stash list``)."""
+    result = _git(path, "stash", "list")
+    return len(
+        [line for line in str(getattr(result, "stdout", "") or "").splitlines() if line.strip()]
+    )
+
+
+def _permission_hint(path: Path, detail: str) -> str:
+    """Zusatzhinweis, wenn Git an fehlenden Dateirechten scheitert."""
+    if "permission denied" not in detail.lower():
+        return ""
+    return (
+        " Gehören Dateien in diesem Ordner dem Benutzer 'root' "
+        f"(Setup per sudo)? Dann 'sudo chown -R \"$USER\" {path}' ausführen."
+    )
 
 
 def _reset_protected(path: Path) -> None:
@@ -1362,9 +1387,10 @@ def update_repo(
     Arbeitsbaum geleert (ignorierte Dateien wie ``.env``, ``config/.env``,
     ``data/``, ``keys/``, ``certs/`` bleiben unangetastet), dann wird – mit
     ``--branch`` – auf den gewünschten Branch gewechselt (verwerfend) oder der
-    aktuelle Branch per ``git pull --ff-only`` aktualisiert. Geschützte
-    Konfigdateien (z. B. ``config/config.json``) werden danach wiederhergestellt;
-    der Stash bleibt für ``git stash pop`` erhalten.
+    aktuelle Branch per ``git pull --ff-only`` aktualisiert. Das Verzeichnis
+    ``config/`` wird beim Stash ausgenommen (Dateien können dem Benutzer ``root``
+    gehören) und nach dem Update wiederhergestellt; der Stash bleibt für
+    ``git stash pop`` erhalten.
     """
     if not (path / ".git").exists():
         return f"{path}: kein Git-Repository – übersprungen."
@@ -1390,19 +1416,32 @@ def update_repo(
     _reset_protected(path)
 
     # 2) Lokale Änderungen sichern und Arbeitsbaum leeren (ignorierte bleiben).
+    #    ``config/`` wird ausgenommen: diese Dateien gehören ggf. dem Benutzer
+    #    'root' (Setup per sudo) und dürfen ein Update nicht blockieren – sie
+    #    bleiben unangetastet und werden unten wiederhergestellt.
     stashed = False
     if git_dirty(path):
         message = f"smemo-update {time.strftime('%Y-%m-%d %H:%M:%S')}"
+        before_stashes = _stash_count(path)
         result = _git(
-            path, *_STASH_IDENTITY, "stash", "push", "--include-untracked", "-m", message
+            path,
+            *_STASH_IDENTITY,
+            "stash",
+            "push",
+            "--include-untracked",
+            "-m",
+            message,
+            "--",
+            ".",
+            ":(exclude)config",
         )
         if int(result.returncode) != 0:
             stderr = str(getattr(result, "stderr", "") or "").strip()
             raise ControlError(
                 f"{path}: lokale Änderungen konnten nicht gesichert werden: "
-                f"{stderr[:300]}"
+                f"{stderr[:300]}{_permission_hint(path, stderr)}"
             )
-        stashed = True
+        stashed = _stash_count(path) > before_stashes
 
     before = git_head(path)
 
@@ -1413,7 +1452,8 @@ def update_repo(
             _restore_protected(saved)
             stderr = str(getattr(fetch, "stderr", "") or "").strip()
             raise ControlError(
-                f"git fetch origin {target} fehlgeschlagen in {path}: {stderr[:300]}"
+                f"git fetch origin {target} fehlgeschlagen in {path}: "
+                f"{stderr[:300]}{_permission_hint(path, stderr)}"
             )
         checkout = _git(path, "checkout", "-B", target, f"origin/{target}")
         if int(checkout.returncode) != 0:
@@ -1421,7 +1461,7 @@ def update_repo(
             stderr = str(getattr(checkout, "stderr", "") or "").strip()
             raise ControlError(
                 f"Branch-Wechsel nach '{target}' fehlgeschlagen in {path}: "
-                f"{stderr[:300]}"
+                f"{stderr[:300]}{_permission_hint(path, stderr)}"
             )
         action = f"Branch → '{target}'"
     elif current is None:
@@ -1433,7 +1473,8 @@ def update_repo(
             _restore_protected(saved)
             stderr = str(getattr(pull, "stderr", "") or "").strip()
             raise ControlError(
-                f"git pull fehlgeschlagen in {path} ({current}): {stderr[:300]}"
+                f"git pull fehlgeschlagen in {path} ({current}): "
+                f"{stderr[:300]}{_permission_hint(path, stderr)}"
             )
         action = f"pull ({current})"
 
